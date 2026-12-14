@@ -1,0 +1,112 @@
+---
+name: audio-compose-cli
+description: Use when inspecting, splitting, cleaning, tone-matching, compressing, limiting, spatializing, mixing multitrack timelines, generating acoustic diagnostic sheets, or muxing/aligning audio with video deterministically via CLI without a DAW GUI.
+---
+
+# Audio Compose CLI（无 DAW 确定性音频编辑、多轨编排与质检技能）
+
+面向 AI Agent 直接驱动的**纯确定性音频处理 CLI + Skill**，无需 Adobe Audition / Reaper / Audacity 等重型 GUI。内部全程采用 **float32 缓冲 + float64 滤波/混音/分析**，配合 **2×2 声学诊断四宫格图 + 严格 JSON 指标 + 磁盘回读与 QA 闸门**，支持 Agent 在 **1–3 轮内闭环完成专业级音频编辑与多轨合成**。
+
+- **主 CLI 脚本**：[scripts/audio_compose.py](scripts/audio_compose.py)（安装后可直接使用 `audio-compose` 命令）
+- **完整参数、配方与排错手册**：[references/parameters-and-recipes.md](references/parameters-and-recipes.md)
+
+---
+
+## 模块总览
+
+| 命令组 | 子命令 | 典型用途 |
+| --- | --- | --- |
+| **诊断与验收** | `doctor` / `inspect` / `verify` / `visualize sheet` | 环境与 FFmpeg 滤镜体检；测 RMS/LUFS/真峰值/频带/ILD/ITD；QA 硬闸门验收；生成 2×2 声学诊断图 |
+| **样本级剪辑** | `edit trim` / `trim-silence` / `split` / `split-silence` / `fade` / `pad` / `gain` / `concat` / `resample` | 精密切分、静音切段、等功率淡化与交叉淡化拼接、局部增益、SoXR 高质量显式重采样 |
+| **多轨工程** | `timeline validate` / `preview` / `render`、`mix overlay` | 声明式 JSON/YAML 多轨时间轴（偏移、裁切、循环底噪床、轨道/片段效果链、dB 自动化包络、母带与 QA 闸门） |
+| **音色与声学对齐** | `tone highpass` / `lowpass` / `eq` / `fingerprint` / `match-eq` | 巴特沃斯高/低通、RBJ 参数均衡、提取平滑频谱指纹、线性相位 Match EQ 对齐不同录音设备的宏观频响 |
+| **修复净化** | `restore denoise` / `deess` | STFT 频谱门控降噪（支持高频保护 `protect-above-hz`）、分频立体声联动动态去齿音 |
+| **动态控制** | `dynamics normalize` / `match-rms` / `compress` / `limit` | LUFS/RMS 电平对齐、立体声联动软拐点压缩、4× 过采样前瞻真峰值限制器 |
+| **立体声与双耳** | `stereo swap` / `balance` / `pan` / `width` / `ild` / `itd` | 声道互换、独立微调、等功率声像、中侧宽度、能量守恒 ILD 与亚采样精确 ITD 延迟 |
+| **时间与音高** | `time stretch` / `pitch` | 调用 FFmpeg Rubber Band（强制 `channels=together` 保护双耳相位）做无机械感微幅变速/变调 |
+| **事件提取** | `events silence` / `onset` | 导出静音区间或瞬态起音时间戳（含左右声道主导方向），支持 JSON/CSV 供下游动画/剪辑对齐 |
+| **音画封装** | `media extract` / `mux` / `still-video` | 从视频抽无损音轨、带时间偏移音画混流、静态封面 + 音频 + 章节打包 MP4 |
+
+---
+
+## 硬规则与安全边界（调用前必读）
+
+1. **绝不覆盖输入文件，所有中间产物写入 `temp/<job>/`**：每次迭代都从原始干净素材重算，不把反复有损压缩后的中间文件再喂回下一轮。
+2. **禁止静默降采样、静默转单声道、静默削波**：
+   - 多文件采样率不一致默认报错，必须显式传 `--allow-resample`（或 `project.allow_resample: true`）走 SoXR 重采样；
+   - 整数 PCM（`PCM_16`/`PCM_24`）输出遇到峰值 `> 1.0` 会直接拒绝写入，必须先降增益或挂 `dynamics limit`；
+   - 中间多步加工一律优先用 `--subtype FLOAT`（32-bit float WAV），最终交付再按需转 `PCM_24` / `FLAC` / `AAC`。
+3. **保护立体声与双耳空间关系**：
+   - `compress`、`limit`、`deess` 默认全立体声联动，严禁左右声道独立动态处理；
+   - `match-eq` 对左右声道施加完全相同的对称线性相位 FIR，不破坏原有 ILD/ITD；
+   - **不要无故做全局 `lowpass`**——若只需要压刺耳齿音，优先用 `restore deess` 或窄带 `tone eq`，保留 8–16 kHz 空气感与微瞬态。
+4. **严格区分样本峰值（dBFS）与真峰值（dBTP）**：高频信号可能出现样本峰值 `-3 dBFS` 但真峰值接近 `0 dBTP` 的样本间过载；正式交付务必通过 `--max-true-peak -1.0 --max-clipped 0`（可选 `--ffmpeg-tp-check` 交叉复核）。
+5. **诚实汇报听感边界**：JSON 指标与四宫格图可验证响度、削波、频带分布、底噪和左右方位，但 Agent 无法代替人耳做主观听感终审；交付时须明确提示用户戴耳机试听关键节点。
+6. **通用性维护红线**：维护本工具时严禁引入私有路径、二进制媒体资产或下游项目专属业务描述。
+
+---
+
+## 标准 3 轮闭环工作流
+
+### 第 1 轮：环境检查 + 体检素材 + 视觉诊断
+
+```bash
+audio-compose doctor
+audio-compose inspect --input temp/<job>/raw.wav --json-out temp/<job>/raw.json
+audio-compose visualize sheet --input temp/<job>/raw.wav --out temp/<job>/raw_sheet.png
+```
+
+读取 `raw.json` 与 `raw_sheet.png`（四宫格）：
+- **左上（1. Waveform）**：L/R 最小最大值包络、红色削波标记、紫色静音区；
+- **右上（2. Spectrogram）**：固定 `-90 ~ 0 dBFS` 对数频谱图，一眼识别底噪带、齿音尖峰、房间混响或高频截断；
+- **左下（3. Loudness）**：250ms 短时 RMS/Peak 曲线与综合 LUFS 线；
+- **右下（4. Stereo）**：逐窗 ILD（`+dB` 偏左，`-dB` 偏右）与 L/R 相关性曲线。
+
+### 第 2 轮：编写多轨配方 JSON → 校验 → 预览
+
+编写 `temp/<job>/session.json`（格式见 [references/parameters-and-recipes.md](references/parameters-and-recipes.md)），执行校验并产出试听音频与四宫格预览图：
+
+```bash
+audio-compose timeline validate --recipe temp/<job>/session.json
+audio-compose timeline preview \
+  --recipe temp/<job>/session.json \
+  --out temp/<job>/round1_sheet.png \
+  --audio-out temp/<job>/round1.wav \
+  --json-out temp/<job>/round1.json
+```
+
+核对 `round1.json` 的 `metrics.before` / `metrics.after`、`warnings` 与 `round1_sheet.png`，针对性调整参数（降噪强度、Match EQ 强度、压限阈值、自动化包络或交叉淡化时长）。
+
+### 第 3 轮：重放已确认配方 → 最终渲染 + QA 硬闸门验收
+
+```bash
+audio-compose timeline render \
+  --recipe temp/<job>/round1.json \
+  --out temp/<job>/final.wav \
+  --subtype PCM_24 \
+  --dither tpdf \
+  --max-true-peak -1.0 \
+  --max-clipped 0 \
+  --ffmpeg-tp-check
+
+audio-compose verify --input temp/<job>/final.wav --recipe temp/<job>/round1.json --ffmpeg-tp-check
+```
+
+若需要输出带封面的试听视频或事件时间戳：
+
+```bash
+audio-compose media still-video \
+  --image temp/<job>/cover.png \
+  --audio temp/<job>/final.wav \
+  --chapters temp/<job>/chapters.json \
+  --out temp/<job>/final.mp4
+```
+
+---
+
+## 退出码与输出契约
+
+- stdout 严格输出单个 JSON 对象（无 `NaN`/`Infinity`）；
+- `0`：成功（`status: "ok"`）；
+- `1`：参数校验、依赖缺失、解码/写入或回读校验失败（`status: "error"`，自动回滚本次写入的文件）；
+- `2`：QA 质量闸门未通过（`status: "quality_gate_failed"`，附 `violations` 与可执行修复建议 `suggest`）。

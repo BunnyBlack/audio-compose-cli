@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audio-compose-cli"
+version = "0.1.0"
+description = "Deterministic, DAW-free CLI + Agent Skill for multitrack audio editing, restoration, dynamics, spatial control, and audio-video alignment."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "soundfile>=0.13",
+    "pyloudnorm>=0.2",
+    "soxr>=1.0",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0.2"]
+test = ["pytest>=8.0"]
+
+[project.scripts]
+audio-compose = "audio_compose:main"
+
+[tool.setuptools]
+py-modules = ["audio_compose"]
+
+[tool.setuptools.package-dir]
+"" = "skills/audio-compose-cli/scripts"
+
+[tool.setuptools.packages.find]
+where = ["skills/audio-compose-cli/scripts"]
+include = ["audio_engine*"]
+
+[tool.pytest.ini_options]
+cache_dir = "temp/pytest_cache"
+testpaths = ["tests"]
