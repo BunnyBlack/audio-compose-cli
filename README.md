@@ -101,12 +101,13 @@ python -B -m pytest -v
 
 All test fixtures are synthesized at runtime under gitignored `temp/` and cleaned up automatically.
 
-## Maintenance & Generality Policy
+## Maintenance, Independence & Generality Policy
 
-This repository ships **CLI + Skill only** and is intentionally kept domain-neutral and reusable:
+This repository ships **standalone CLI + Skill only** and **must strictly preserve its independence and domain-neutral generality across all future maintenance and iterations**:
 
-- **Do not commit any audio, video, or image media assets**.
-- **Do not introduce downstream project names, private local paths, character/IP references, or bespoke business-workflow instructions** into code, `SKILL.md`, `references/`, or `README.md`.
+- **Zero real-project or downstream dependencies**: Never couple this library to any real production project, external workspace, private local path, external repository, custom model service, or project-specific runtime/configuration. Every feature and test must remain 100% self-contained and runnable standalone.
+- **Do not commit any audio, video, or image media assets** (tests must synthesize waveforms at runtime under gitignored `temp/`).
+- **Do not introduce downstream project names, character/IP references, or bespoke business-workflow rules** into code, CLI flags, presets, `SKILL.md`, `references/`, or `README.md`. Keep project-specific wrappers and domain presets strictly in downstream consumer repositories.
 - See [AGENTS.md](AGENTS.md) for the full maintenance checklist.
 
 ## License
