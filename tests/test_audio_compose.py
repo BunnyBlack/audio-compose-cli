@@ -805,3 +805,66 @@ def test_r3_empty_still_video_zero_packet_video_and_strict_integer_ceiling(workd
     assert keep_out.read_bytes() == b"KEEP_ME"
 
 
+@pytest.mark.skipif(not HAS_RUBBERBAND, reason="FFmpeg rubberband filter not available")
+def test_rubberband_channel_mode_prevents_high_ild_crosstalk(workdir, capsys):
+    # Hard-panned stereo signal with transients on Right and near-silent Left (|ILD| > 40 dB)
+    n = int(SR * 1.5)
+    t = np.arange(n, dtype=np.float64) / SR
+    right = 0.20 * np.sin(2.0 * np.pi * 440.0 * t)
+    # Add short broadband impulses to stress phase-vocoder Mid/Side cancellation
+    rng = np.random.default_rng(1234)
+    for pos in (int(0.3 * SR), int(0.7 * SR), int(1.1 * SR)):
+        right[pos : pos + 400] += 0.35 * rng.standard_normal(400) * np.hanning(400)
+    left = 1e-4 * rng.standard_normal(n)  # ~ -80 dBFS quiet opposite channel
+    hard_panned = AudioBuffer(samples=np.stack([left, right], axis=1).astype(np.float32), sample_rate=SR)
+    src = workdir / "hard_panned.wav"
+    save_audio(hard_panned, src, subtype="FLOAT")
+
+    # 1. Default --channels auto must resolve to 'apart' and prevent crosstalk into quiet Left channel
+    out_auto = workdir / "hp_auto.wav"
+    c_auto, d_auto = _run_cli(
+        ["time", "stretch", "--input", str(src), "--tempo", "0.93", "--out", str(out_auto)],
+        capsys,
+    )
+    assert c_auto == 0
+    assert d_auto["operation"]["channels_requested"] == "auto"
+    assert d_auto["operation"]["channels_resolved"] == "apart"
+    assert d_auto["metrics"]["after"]["rms_per_channel_dbfs"][0] < -65.0
+    assert d_auto["metrics"]["after"]["stereo"]["ild_db"] < -40.0
+
+    # 2. Centered stereo with --channels auto must resolve to 'together'
+    centered = workdir / "centered.wav"
+    save_audio(_sine(440.0, 1.0, amp=0.25, channels=2), centered, subtype="FLOAT")
+    out_ctr = workdir / "ctr_auto.wav"
+    c_ctr, d_ctr = _run_cli(
+        ["time", "stretch", "--input", str(centered), "--tempo", "0.95", "--out", str(out_ctr)],
+        capsys,
+    )
+    assert c_ctr == 0
+    assert d_ctr["operation"]["channels_resolved"] == "together"
+
+    # 3. Timeline validate must reject invalid time.channels and accept valid time.channels
+    bad_rec = {
+        "schema_version": 1,
+        "project": {"sample_rate": SR, "channels": 2},
+        "sources": {"s": {"path": str(src)}},
+        "tracks": [{"id": "t", "clips": [{"source": "s", "at_s": 0.0}], "effects": [{"type": "time", "tempo": 0.95, "channels": "bad"}]}],
+    }
+    bad_p = workdir / "bad_time_channels.json"
+    bad_p.write_text(json.dumps(bad_rec), encoding="utf-8")
+    c_bad, _ = _run_cli(["timeline", "validate", "--recipe", str(bad_p)], capsys)
+    assert c_bad == 1
+
+    good_rec = {
+        "schema_version": 1,
+        "project": {"sample_rate": SR, "channels": 2},
+        "sources": {"s": {"path": str(src)}},
+        "tracks": [{"id": "t", "clips": [{"source": "s", "at_s": 0.0}], "effects": [{"type": "time", "tempo": 0.95, "channels": "apart"}]}],
+    }
+    good_p = workdir / "good_time_channels.json"
+    good_p.write_text(json.dumps(good_rec), encoding="utf-8")
+    c_good, _ = _run_cli(["timeline", "validate", "--recipe", str(good_p)], capsys)
+    assert c_good == 0
+
+
+

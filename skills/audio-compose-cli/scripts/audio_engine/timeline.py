@@ -238,13 +238,22 @@ def apply_single_effect(
     if etype == "itd":
         return apply_itd(buf, float(params["itd_ms"]))
     if etype == "time":
+        ch_mode = str(params.get("channels", "auto"))
+        formant = str(params.get("formant", "preserved"))
         out = rubberband_transform(
             buf,
             tempo=float(params.get("tempo", 1.0)),
             pitch_semitones=float(params.get("pitch_semitones", 0.0)),
-            formant=str(params.get("formant", "preserved")),
+            formant=formant,
+            channels=ch_mode,
         )
-        return out, {"tempo": float(params.get("tempo", 1.0)), "pitch_semitones": float(params.get("pitch_semitones", 0.0))}
+        return out, {
+            "tempo": float(params.get("tempo", 1.0)),
+            "pitch_semitones": float(params.get("pitch_semitones", 0.0)),
+            "formant": formant,
+            "channels_requested": ch_mode,
+            "channels_resolved": out.metadata.get("channels_resolved", ch_mode),
+        }
     raise ValidationError(f"Unknown effect type: {etype!r}")
 
 
@@ -321,6 +330,17 @@ def _validate_and_resolve_effects(
             raise ValidationError(
                 f"Effect 'match_eq' in {context}[{idx}] requires 'reference_fingerprint' or 'reference_path'"
             )
+        if etype == "time":
+            ch_mode = str(eff.get("channels", "auto"))
+            if ch_mode not in {"auto", "apart", "together"}:
+                raise ValidationError(
+                    f"Effect 'time' in {context}[{idx}].channels must be one of ['apart', 'auto', 'together'], got {ch_mode!r}"
+                )
+            formant_mode = str(eff.get("formant", "preserved"))
+            if formant_mode not in {"preserved", "shifted"}:
+                raise ValidationError(
+                    f"Effect 'time' in {context}[{idx}].formant must be one of ['preserved', 'shifted'], got {formant_mode!r}"
+                )
         norm_eff = dict(eff)
         norm_eff["type"] = etype
         for path_key in ("noise_path", "reference_path"):

@@ -369,20 +369,60 @@ def create_still_video(
             meta_file.unlink(missing_ok=True)
 
 
+_VALID_RUBBERBAND_CHANNELS = {"auto", "apart", "together"}
+_VALID_RUBBERBAND_FORMANTS = {"preserved", "shifted"}
+_AUTO_APART_ILD_THRESHOLD_DB = 12.0
+
+
+def _resolve_rubberband_channels(buf: AudioBuffer, channels: str) -> str:
+    """Resolve Rubber Band channel coupling mode.
+
+    High-separation / hard-panned stereo signals (|ILD| >= 12 dB) suffer Mid/Side
+    phase-vocoder cancellation bleed under 'together', so 'auto' selects 'apart'.
+    """
+    if channels not in _VALID_RUBBERBAND_CHANNELS:
+        raise ValidationError(f"channels must be one of {sorted(_VALID_RUBBERBAND_CHANNELS)}, got {channels!r}")
+    if buf.channels < 2:
+        return "apart"
+    if channels in {"apart", "together"}:
+        return channels
+    s = np.asarray(buf.samples, dtype=np.float64)
+    rms_l = float(np.sqrt(np.mean(s[:, 0] ** 2))) if s.size else 0.0
+    rms_r = float(np.sqrt(np.mean(s[:, 1] ** 2))) if s.size else 0.0
+    hi = max(rms_l, rms_r)
+    if hi <= 1e-12:
+        return "together"
+    lo = max(min(rms_l, rms_r), 1e-12)
+    ild_abs_db = 20.0 * math.log10(hi / lo)
+    return "apart" if ild_abs_db >= _AUTO_APART_ILD_THRESHOLD_DB else "together"
+
+
 def rubberband_transform(
     buf: AudioBuffer,
     *,
     tempo: float = 1.0,
     pitch_semitones: float = 0.0,
     formant: str = "preserved",
+    channels: str = "auto",
 ) -> AudioBuffer:
-    """High-quality time-stretch / pitch-shift via FFmpeg rubberband with coupled stereo channels."""
+    """High-quality time-stretch / pitch-shift via FFmpeg rubberband."""
     if tempo <= 0.1 or tempo > 4.0:
         raise ValidationError(f"tempo must be in (0.1, 4.0], got {tempo}")
     if abs(pitch_semitones) > 24.0:
         raise ValidationError(f"pitch_semitones must be in [-24, 24], got {pitch_semitones}")
+    if formant not in _VALID_RUBBERBAND_FORMANTS:
+        raise ValidationError(f"formant must be one of {sorted(_VALID_RUBBERBAND_FORMANTS)}, got {formant!r}")
+    resolved_channels = _resolve_rubberband_channels(buf, channels)
     if abs(tempo - 1.0) < 1e-6 and abs(pitch_semitones) < 1e-6:
-        return buf.copy()
+        out_buf = buf.copy()
+        out_buf.metadata.update({
+            "tempo": tempo,
+            "pitch_semitones": pitch_semitones,
+            "formant": formant,
+            "channels_requested": channels,
+            "channels_resolved": resolved_channels,
+        })
+        return out_buf
 
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -394,7 +434,7 @@ def rubberband_transform(
     pitch_scale = 2.0 ** (float(pitch_semitones) / 12.0)
     filt = (
         f"rubberband=tempo={tempo:.6f}:pitch={pitch_scale:.6f}:"
-        f"channels=together:formant={formant}:transients=crisp"
+        f"channels={resolved_channels}:formant={formant}:transients=crisp"
     )
     cmd = [
         ffmpeg,
@@ -421,5 +461,12 @@ def rubberband_transform(
     return AudioBuffer(
         samples=arr.reshape((-1, buf.channels)).copy(),
         sample_rate=buf.sample_rate,
-        metadata={**buf.metadata, "tempo": tempo, "pitch_semitones": pitch_semitones},
+        metadata={
+            **buf.metadata,
+            "tempo": tempo,
+            "pitch_semitones": pitch_semitones,
+            "formant": formant,
+            "channels_requested": channels,
+            "channels_resolved": resolved_channels,
+        },
     )

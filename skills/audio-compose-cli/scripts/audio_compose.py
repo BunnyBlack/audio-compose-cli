@@ -1181,19 +1181,43 @@ def build_parser() -> JsonArgumentParser:
     )
 
     # time
-    p_tm = sub.add_parser("time", help="Time-stretch and pitch-shift via FFmpeg Rubber Band (coupled stereo)")
+    p_tm = sub.add_parser("time", help="Time-stretch and pitch-shift via FFmpeg Rubber Band")
     tm_sub = p_tm.add_subparsers(dest="action", required=True)
+
+    def _run_time_stretch(e: Any, b: Any, a: Any) -> tuple[Any, dict[str, Any]]:
+        out = e.rubberband_transform(b, tempo=a.tempo, formant=a.formant, channels=a.channels)
+        return out, {
+            "tempo": a.tempo,
+            "formant": a.formant,
+            "channels_requested": a.channels,
+            "channels_resolved": out.metadata.get("channels_resolved", a.channels),
+        }
+
+    def _run_time_pitch(e: Any, b: Any, a: Any) -> tuple[Any, dict[str, Any]]:
+        out = e.rubberband_transform(b, pitch_semitones=a.semitones, formant=a.formant, channels=a.channels)
+        return out, {
+            "semitones": a.semitones,
+            "formant": a.formant,
+            "channels_requested": a.channels,
+            "channels_resolved": out.metadata.get("channels_resolved", a.channels),
+        }
 
     p_ts2 = tm_sub.add_parser("stretch", help="Change tempo without altering pitch (e.g. 0.95 = 5% slower)")
     p_ts2.add_argument("--input", required=True)
     p_ts2.add_argument("--tempo", type=float, required=True)
     p_ts2.add_argument("--formant", choices=["preserved", "shifted"], default="preserved")
+    p_ts2.add_argument(
+        "--channels",
+        choices=["auto", "apart", "together"],
+        default="auto",
+        help="Stereo coupling mode: 'auto' uses 'apart' when |ILD| >= 12 dB to avoid Mid/Side bleed",
+    )
     _add_common_output_args(p_ts2)
     p_ts2.set_defaults(
         handler=lambda a: _run_single_input_transform(
             "time stretch", a,
-            lambda e, b: (e.rubberband_transform(b, tempo=a.tempo, formant=a.formant), {"tempo": a.tempo, "formant": a.formant}),
-            recipe_extra={"tempo": a.tempo, "formant": a.formant},
+            lambda e, b: _run_time_stretch(e, b, a),
+            recipe_extra={"tempo": a.tempo, "formant": a.formant, "channels": a.channels},
         )
     )
 
@@ -1201,15 +1225,18 @@ def build_parser() -> JsonArgumentParser:
     p_pt.add_argument("--input", required=True)
     p_pt.add_argument("--semitones", type=float, required=True)
     p_pt.add_argument("--formant", choices=["preserved", "shifted"], default="preserved")
+    p_pt.add_argument(
+        "--channels",
+        choices=["auto", "apart", "together"],
+        default="auto",
+        help="Stereo coupling mode: 'auto' uses 'apart' when |ILD| >= 12 dB to avoid Mid/Side bleed",
+    )
     _add_common_output_args(p_pt)
     p_pt.set_defaults(
         handler=lambda a: _run_single_input_transform(
             "time pitch", a,
-            lambda e, b: (
-                e.rubberband_transform(b, pitch_semitones=a.semitones, formant=a.formant),
-                {"semitones": a.semitones, "formant": a.formant},
-            ),
-            recipe_extra={"semitones": a.semitones, "formant": a.formant},
+            lambda e, b: _run_time_pitch(e, b, a),
+            recipe_extra={"semitones": a.semitones, "formant": a.formant, "channels": a.channels},
         )
     )
 

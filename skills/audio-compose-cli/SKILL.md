@@ -23,7 +23,7 @@ description: Use when inspecting, splitting, cleaning, tone-matching, compressin
 | **修复净化** | `restore denoise` / `deess` | STFT 频谱门控降噪（支持高频保护 `protect-above-hz`）、分频立体声联动动态去齿音 |
 | **动态控制** | `dynamics normalize` / `match-rms` / `compress` / `limit` | LUFS/RMS 电平对齐、立体声联动软拐点压缩、4× 过采样前瞻真峰值限制器 |
 | **立体声与双耳** | `stereo swap` / `balance` / `pan` / `width` / `ild` / `itd` | 声道互换、独立微调、等功率声像、中侧宽度、能量守恒 ILD 与亚采样精确 ITD 延迟 |
-| **时间与音高** | `time stretch` / `pitch` | 调用 FFmpeg Rubber Band（强制 `channels=together` 保护双耳相位）做无机械感微幅变速/变调 |
+| **时间与音高** | `time stretch` / `pitch` | 调用 FFmpeg Rubber Band 做无机械感微幅变速/变调；`--channels auto` 在高分离度立体声（`\|ILD\| ≥ 12 dB`）自动切 `apart` 避免 Mid/Side 跨声道串音，常规立体声保留 `together` |
 | **事件提取** | `events silence` / `onset` | 导出静音区间或瞬态起音时间戳（含左右声道主导方向），支持 JSON/CSV 供下游动画/剪辑对齐 |
 | **音画封装** | `media extract` / `mux` / `still-video` | 从视频抽无损音轨、带时间偏移音画混流、静态封面 + 音频 + 章节打包 MP4 |
 

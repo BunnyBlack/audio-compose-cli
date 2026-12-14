@@ -173,8 +173,8 @@ When blending clips recorded on different microphones or rooms:
 - `stereo width`: `--input`, `--width` + common output flags.
 - `stereo ild`: `--input`, `--ild-db`, `--mode {delta,target}`, `--no-preserve-energy` + common output flags.
 - `stereo itd`: `--input`, `--itd-ms` + common output flags.
-- `time stretch`: `--input`, `--tempo`, `--formant {preserved,shifted}` + common output flags.
-- `time pitch`: `--input`, `--semitones`, `--formant {preserved,shifted}` + common output flags.
+- `time stretch`: `--input`, `--tempo`, `--formant {preserved,shifted}`, `--channels {auto,apart,together}` (default `auto`: selects `apart` when stereo `|ILD| >= 12 dB` to prevent Mid/Side crosstalk bleed, otherwise `together`) + common output flags.
+- `time pitch`: `--input`, `--semitones`, `--formant {preserved,shifted}`, `--channels {auto,apart,together}` (default `auto`) + common output flags.
 - `events silence`: `--input`, `--threshold-db` (-50), `--min-silence-s` (0.25), `--out`, `--overwrite`.
 - `events onset`: `--input`, `--hop-ms` (10), `--threshold-sigma` (2.0), `--min-gap-s` (0.12), `--min-level-db` (-55), `--out`, `--overwrite`.
 - `media extract`: `--input`, `--out`, `--sample-rate`, `--subtype {FLOAT,PCM_24,PCM_16,PCM_32}`, `--overwrite`.
