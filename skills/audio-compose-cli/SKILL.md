@@ -16,15 +16,15 @@ description: Use when inspecting, splitting, cleaning, tone-matching, compressin
 
 | 命令组 | 子命令 | 典型用途 |
 | --- | --- | --- |
-| **诊断与验收** | `doctor` / `inspect` / `verify` / `visualize sheet` | 环境与 FFmpeg 滤镜体检；测 RMS/LUFS/真峰值/频带/ILD/ITD；QA 硬闸门验收；生成 2×2 声学诊断图 |
-| **样本级剪辑** | `edit trim` / `trim-silence` / `split` / `split-silence` / `fade` / `pad` / `gain` / `concat` / `resample` | 精密切分、静音切段、等功率淡化与交叉淡化拼接、局部增益、SoXR 高质量显式重采样 |
-| **多轨工程** | `timeline validate` / `preview` / `render`、`mix overlay` | 声明式 JSON/YAML 多轨时间轴（偏移、裁切、循环底噪床、轨道/片段效果链、dB 自动化包络、母带与 QA 闸门） |
-| **音色与声学对齐** | `tone highpass` / `lowpass` / `eq` / `fingerprint` / `match-eq` | 巴特沃斯高/低通、RBJ 参数均衡、提取平滑频谱指纹、线性相位 Match EQ 对齐不同录音设备的宏观频响 |
-| **修复净化** | `restore denoise` / `deess` | STFT 频谱门控降噪（支持高频保护 `protect-above-hz`）、分频立体声联动动态去齿音 |
-| **动态控制** | `dynamics normalize` / `match-rms` / `compress` / `limit` | LUFS/RMS 电平对齐、立体声联动软拐点压缩、4× 过采样前瞻真峰值限制器 |
+| **诊断与验收** | `doctor` / `inspect` (`--stream`) / `analyze frames` / `verify` / `visualize sheet` | 环境与 FFmpeg 滤镜体检；全量测 RMS/LUFS/真峰值/短时响度（LUFS-M/S/LRA）/逐声道频带/ILD/ITD，或 `--stream` 低内存流式扫描；逐窗 JSONL 时间序列分析；QA 硬闸门验收（支持真峰值、样本峰值、综合/瞬时/短时 LUFS、LRA、ILD）；生成 2×2 声学诊断图 |
+| **样本级剪辑** | `edit trim` / `export-ranges` / `trim-silence` / `split` / `split-silence` / `fade` / `pad` / `gain` / `concat` / `resample` | 有界 I/O 精密裁切与批量帧区间导出、静音切段、等功率淡化与交叉淡化拼接、全局或平滑渐变局部增益（`--fade-ms`）、SoXR 高质量显式重采样 |
+| **多轨工程** | `timeline validate` / `preview` / `render`、`mix overlay` | 声明式 JSON/YAML 多轨时间轴（偏移、裁切、循环底噪床、轨道/片段效果链与触发审计日志、dB 自动化包络、多轨外部侧链避让 `ducking`、严格参数校验、母带与 QA 闸门） |
+| **音色与声学对齐** | `tone highpass` / `lowpass` / `eq` / `dynamic-eq` / `fingerprint` / `match-eq` | 巴特沃斯高/低通、RBJ 参数均衡与动态均衡（均支持 `--channels both/left/right/mid/side`）、提取平滑频谱指纹、线性相位 Match EQ 对齐不同录音设备的宏观频响 |
+| **修复净化** | `restore denoise` / `deess` / `declick` | STFT 频谱门控降噪（支持高频保护 `protect-above-hz` 与立体声联动 `--stereo-linked`）、分频立体声联动动态去齿音（支持 `--attack-ms` / `--release-ms`）、孤立点击/断裂局部插值修复（区外逐样本不变，可选 `--diff-out` 差值试听） |
+| **动态控制** | `dynamics normalize` / `match-rms` / `compress` / `limit` | LUFS/RMS 电平对齐（`match-rms` 支持 `--active-threshold-db` 活动区门限与 `--channel all/left/right/max`）、立体声联动软拐点压缩、4× 过采样前瞻真峰值限制器 |
 | **立体声与双耳** | `stereo swap` / `balance` / `pan` / `width` / `ild` / `itd` | 声道互换、独立微调、等功率声像、中侧宽度、能量守恒 ILD 与亚采样精确 ITD 延迟 |
 | **时间与音高** | `time stretch` / `pitch` | 调用 FFmpeg Rubber Band 做无机械感微幅变速/变调；`--channels auto` 在高分离度立体声（`\|ILD\| ≥ 12 dB`）自动切 `apart` 避免 Mid/Side 跨声道串音，常规立体声保留 `together` |
-| **事件提取** | `events silence` / `onset` | 导出静音区间或瞬态起音时间戳（含左右声道主导方向），支持 JSON/CSV 供下游动画/剪辑对齐 |
+| **事件提取** | `events silence` / `onset` / `clicks` | 导出静音区间、瞬态起音时间戳（含左右声道主导方向）或孤立点击/断点候选区，支持 JSON/CSV 供下游自动化或 `restore declick --regions` 精确修复 |
 | **音画封装** | `media extract` / `mux` / `still-video` | 从视频抽无损音轨、带时间偏移音画混流、静态封面 + 音频 + 章节打包 MP4 |
 
 ---

@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .model import AudioBuffer, ValidationError, db_to_linear
+from .model import AudioBuffer, ValidationError, db_to_linear, require_finite_num, require_strict_bool
 
 
 def _require_stereo(buf: AudioBuffer, op_name: str) -> None:
@@ -27,6 +27,8 @@ def swap_channels(buf: AudioBuffer) -> tuple[AudioBuffer, dict[str, Any]]:
 def apply_balance(buf: AudioBuffer, *, left_db: float = 0.0, right_db: float = 0.0) -> tuple[AudioBuffer, dict[str, Any]]:
     """Apply explicit per-channel gain in dB without mixing channels together."""
     _require_stereo(buf, "balance")
+    left_db = require_finite_num("left_db", left_db)
+    right_db = require_finite_num("right_db", right_db)
     gl = db_to_linear(left_db)
     gr = db_to_linear(right_db)
     out = buf.samples.astype(np.float64)
@@ -40,6 +42,7 @@ def apply_balance(buf: AudioBuffer, *, left_db: float = 0.0, right_db: float = 0
 
 def apply_pan(buf: AudioBuffer, pan: float, *, law: str = "constant_power") -> tuple[AudioBuffer, dict[str, Any]]:
     """Pan mono or stereo buffer with pan in [-1.0 (full left), +1.0 (full right)]."""
+    pan = require_finite_num("pan", pan)
     if not (-1.0 <= pan <= 1.0):
         raise ValidationError(f"pan must be within [-1.0, 1.0], got {pan}")
     t = (float(pan) + 1.0) * 0.5  # 0 = full left, 1 = full right
@@ -75,6 +78,7 @@ def apply_pan(buf: AudioBuffer, pan: float, *, law: str = "constant_power") -> t
 def apply_stereo_width(buf: AudioBuffer, width: float) -> tuple[AudioBuffer, dict[str, Any]]:
     """Mid-side stereo width control: 0.0 = mono, 1.0 = original, >1.0 = wider (max 2.0)."""
     _require_stereo(buf, "width")
+    width = require_finite_num("width", width)
     if width < 0.0 or width > 2.5:
         raise ValidationError(f"width must be in [0.0, 2.5], got {width}")
     x64 = buf.samples.astype(np.float64)
@@ -99,6 +103,8 @@ def apply_ild(
     mode='target': set overall RMS ILD to exact ild_db.
     """
     _require_stereo(buf, "ild")
+    ild_db = require_finite_num("ild_db", ild_db)
+    preserve_energy = require_strict_bool("preserve_energy", preserve_energy)
     x64 = buf.samples.astype(np.float64)
     el = float(np.mean(x64[:, 0] ** 2)) if x64.shape[0] else 0.0
     er = float(np.mean(x64[:, 1] ** 2)) if x64.shape[0] else 0.0
@@ -164,6 +170,7 @@ def apply_itd(buf: AudioBuffer, itd_ms: float) -> tuple[AudioBuffer, dict[str, A
     Negative itd_ms delays the LEFT channel (perceived source on RIGHT).
     """
     _require_stereo(buf, "itd")
+    itd_ms = require_finite_num("itd_ms", itd_ms)
     if abs(itd_ms) > 20.0:
         raise ValidationError(f"itd_ms must be within [-20.0, 20.0] ms, got {itd_ms}")
     delay_samples = abs(float(itd_ms)) * buf.sample_rate / 1000.0

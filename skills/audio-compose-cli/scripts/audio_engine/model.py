@@ -95,8 +95,35 @@ class AudioBuffer:
         )
 
 
+def require_finite_num(name: str, value: Any) -> float:
+    """Validate that value is a finite real number (rejects bool, None, NaN, Inf)."""
+    if isinstance(value, bool) or value is None:
+        raise ValidationError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValidationError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+def require_strict_int(name: str, value: Any) -> int:
+    """Validate that value is an exact integer (rejects bool, float, str)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{name} must be an integer (not bool/float/str), got {value!r}")
+    return int(value)
+
+
+def require_strict_bool(name: str, value: Any) -> bool:
+    """Validate that value is a true boolean (rejects string 'false', ints, None)."""
+    if not isinstance(value, bool):
+        raise ValidationError(f"{name} must be a boolean (true/false), got {value!r}")
+    return value
+
+
 def db_to_linear(db: float) -> float:
-    return float(10.0 ** (float(db) / 20.0))
+    return float(10.0 ** (require_finite_num("db", db) / 20.0))
 
 
 def linear_to_db(value: float, floor_db: float | None = None) -> float | None:
@@ -170,13 +197,24 @@ def _same_existing_file(a: Path, b: Path) -> bool:
     return False
 
 
+def _is_ancestor_or_descendant(a: Path, b: Path) -> bool:
+    pa = a.resolve(strict=False)
+    pb = b.resolve(strict=False)
+    if os.name == "nt":
+        ka = os.path.normcase(str(pa))
+        kb = os.path.normcase(str(pb))
+        sep = os.sep
+        return kb.startswith(ka.rstrip(sep) + sep) or ka.startswith(kb.rstrip(sep) + sep)
+    return pa in pb.parents or pb in pa.parents
+
+
 def validate_distinct_paths(
     inputs: Iterable[Path | None],
     outputs: Iterable[Path | None],
     *,
     allow_overwrite: bool = False,
 ) -> None:
-    """Ensure outputs never collide with inputs, with each other, or with existing files unless allowed."""
+    """Ensure outputs never collide with inputs, with each other, with ancestor/descendant paths, or with existing files unless allowed."""
     in_paths = [Path(p) for p in inputs if p is not None]
     out_paths = [Path(p) for p in outputs if p is not None]
 
@@ -188,10 +226,18 @@ def validate_distinct_paths(
                 raise ValidationError(
                     f"Output path must be distinct from input path: {out_p} == {in_p}"
                 )
+            if _is_ancestor_or_descendant(out_p, in_p):
+                raise ValidationError(
+                    f"Output path conflicts with input file/directory hierarchy: {out_p} vs {in_p}"
+                )
         for prev_key, prev_p in seen_out:
             if out_key == prev_key or _same_existing_file(out_p, prev_p):
                 raise ValidationError(
                     f"Output paths must be distinct from each other: {out_p} == {prev_p}"
+                )
+            if _is_ancestor_or_descendant(out_p, prev_p):
+                raise ValidationError(
+                    f"Output paths conflict with each other as file/parent directory: {out_p} vs {prev_p}"
                 )
         if out_p.exists() and not allow_overwrite:
             raise ValidationError(
@@ -202,10 +248,14 @@ def validate_distinct_paths(
 
 @contextmanager
 def file_transaction(target_paths: Iterable[Path | None]):
-    """Backup existing target files to sibling temp files and restore/clean up on any failure."""
+    """Backup existing target files to sibling temp files and restore/clean up on any failure or interrupt.
+
+    Backup directories are preserved by default and only removed after normal commit or confirmed
+    complete restore, so an interrupt during rollback never destroys the last backup copy.
+    """
     targets = [Path(p) for p in target_paths if p is not None]
     backups: dict[Path, tuple[Path | None, Path | None]] = {}
-    preserved_dirs: set[Path] = set()
+    cleanup_allowed: set[Path] = set()
     try:
         for p in targets:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -217,7 +267,10 @@ def file_transaction(target_paths: Iterable[Path | None]):
             else:
                 backups[p] = (None, None)
         yield
-    except Exception as orig_exc:
+        for _, bdir in backups.values():
+            if bdir is not None:
+                cleanup_allowed.add(bdir)
+    except BaseException as orig_exc:
         restore_failures: list[str] = []
         for p, (bak, bdir) in backups.items():
             try:
@@ -225,9 +278,9 @@ def file_transaction(target_paths: Iterable[Path | None]):
                     shutil.copy2(bak, p)
                 elif p.exists():
                     p.unlink()
-            except OSError as rest_exc:
                 if bdir is not None:
-                    preserved_dirs.add(bdir)
+                    cleanup_allowed.add(bdir)
+            except OSError as rest_exc:
                 restore_failures.append(f"{p} (backup preserved at {bak}): {rest_exc}")
         if restore_failures:
             raise ValidationError(
@@ -236,5 +289,5 @@ def file_transaction(target_paths: Iterable[Path | None]):
         raise
     finally:
         for _, bdir in backups.values():
-            if bdir is not None and bdir not in preserved_dirs:
+            if bdir is not None and bdir in cleanup_allowed:
                 shutil.rmtree(bdir, ignore_errors=True)

@@ -190,20 +190,49 @@ def apply_gain(
     *,
     start_s: float | None = None,
     end_s: float | None = None,
+    fade_ms: float = 0.0,
 ) -> tuple[AudioBuffer, dict[str, Any]]:
-    """Apply exact linear gain globally or strictly inside [start_s, end_s)."""
+    """Apply linear gain globally or strictly inside [start_s, end_s) with optional smooth boundary ramp."""
+    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
+        raise ValidationError(f"gain_db must be finite, got {gain_db!r}")
+    if isinstance(fade_ms, bool) or not math.isfinite(float(fade_ms)) or float(fade_ms) < 0.0:
+        raise ValidationError(f"fade_ms must be finite and >= 0, got {fade_ms}")
+    gain_db = float(gain_db)
+    fade_ms = float(fade_ms)
     lin = db_to_linear(gain_db)
     out = buf.samples.copy()
     f0 = 0 if start_s is None else sec_to_frames(start_s, buf.sample_rate)
     f1 = buf.frames if end_s is None else sec_to_frames(end_s, buf.sample_rate)
     if f0 < 0 or f1 > buf.frames or f0 >= f1:
         raise ValidationError(f"Invalid gain region [{start_s}, {end_s}) -> frames [{f0}, {f1})")
-    if abs(gain_db) > 0.0:
-        out[f0:f1] = (out[f0:f1].astype(np.float64) * lin).astype(np.float32)
     is_local = (f0 > 0) or (f1 < buf.frames)
+    has_in = f0 > 0
+    has_out = f1 < buf.frames
+    span_len = f1 - f0
+    fade_frames = int(round(fade_ms * buf.sample_rate / 1000.0)) if is_local and fade_ms > 0.0 else 0
+    if fade_frames > 0:
+        max_fade = (span_len // 2) if (has_in and has_out) else span_len
+        fade_frames = min(fade_frames, max_fade)
+    if abs(gain_db) > 0.0:
+        if fade_frames > 0:
+            db_env = np.full(span_len, gain_db, dtype=np.float64)
+            if fade_frames == 1:
+                ramp_in = np.array([0.5], dtype=np.float64)
+            else:
+                ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_frames, dtype=np.float64)))
+            if has_in:
+                db_env[:fade_frames] = gain_db * ramp_in
+            if has_out:
+                db_env[-fade_frames:] = gain_db * ramp_in[::-1]
+            lin_env = np.power(10.0, db_env / 20.0)[:, np.newaxis]
+            out[f0:f1] = (out[f0:f1].astype(np.float64) * lin_env).astype(np.float32)
+        else:
+            out[f0:f1] = (out[f0:f1].astype(np.float64) * lin).astype(np.float32)
     return AudioBuffer(samples=out, sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
         "gain_db": float(gain_db),
         "linear_gain": round(lin, 6),
+        "fade_ms": float(fade_ms),
+        "fade_frames": int(fade_frames),
         "edit_region_frames": [f0, f1],
         "is_local_edit": is_local,
     }

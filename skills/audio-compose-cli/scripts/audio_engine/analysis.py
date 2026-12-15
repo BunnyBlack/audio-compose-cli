@@ -9,7 +9,14 @@ import numpy as np
 import pyloudnorm as pyln
 from scipy import signal
 
-from .model import AudioBuffer, EPS, ValidationError, linear_to_db
+from .model import (
+    AudioBuffer,
+    EPS,
+    ValidationError,
+    linear_to_db,
+    require_finite_num,
+    require_strict_int,
+)
 
 SPECTRAL_BANDS: tuple[tuple[str, float, float], ...] = (
     ("sub_20_80", 20.0, 80.0),
@@ -75,6 +82,180 @@ def compute_integrated_lufs(samples: np.ndarray, sample_rate: int) -> tuple[floa
         return val, None
     except Exception as exc:
         return None, f"lufs_error:{exc}"
+
+
+def _k_weight_signal(x64: np.ndarray, sample_rate: int) -> np.ndarray | None:
+    """Apply ITU-R BS.1770-4 K-weighting (pre-filter shelf + RLB highpass), returning None if unsupported/nonfinite."""
+    if sample_rate < 8000:
+        return None
+    meter = pyln.Meter(sample_rate)
+    y = x64.copy()
+    filters_map = getattr(meter, "_filters", None)
+    if isinstance(filters_map, dict) and filters_map:
+        for flt in filters_map.values():
+            b = getattr(flt, "b", None)
+            a = getattr(flt, "a", None)
+            if b is None or a is None:
+                return None
+            y = signal.lfilter(b, a, y, axis=0)
+    else:
+        for kind, params in (
+            ("high_shelf", (4.0, 1.0 / math.sqrt(2.0), 1500.0)),
+            ("high_pass", (0.0, 0.5, 38.0)),
+        ):
+            flt = pyln.IIRfilter(params[0], params[1], params[2], sample_rate, kind)
+            y = signal.lfilter(flt.b, flt.a, y, axis=0)
+    if not np.all(np.isfinite(y)):
+        return None
+    return y
+
+
+def compute_loudness_timeline(
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    hop_ms: float = 100.0,
+    include_series: bool = False,
+) -> dict[str, Any]:
+    """Compute EBU Tech 3341 Momentary (400 ms) and Short-Term (3 s) LUFS dynamics and LRA."""
+    def _empty_result(note: str) -> dict[str, Any]:
+        return {
+            "hop_ms": float(hop_ms) if isinstance(hop_ms, (int, float)) and not isinstance(hop_ms, bool) and math.isfinite(float(hop_ms)) else 100.0,
+            "max_momentary_lufs": None,
+            "max_momentary_at_s": None,
+            "max_short_term_lufs": None,
+            "max_short_term_at_s": None,
+            "loudness_range_lu": None,
+            "max_momentary_jump_db": None,
+            "max_momentary_jump_at_s": None,
+            "note": note,
+        }
+
+    if isinstance(hop_ms, bool) or not isinstance(hop_ms, (int, float)) or not math.isfinite(float(hop_ms)) or float(hop_ms) <= 0.0:
+        raise ValidationError(f"hop_ms must be a finite positive number, got {hop_ms!r}")
+    if samples.size == 0:
+        return _empty_result("empty_audio")
+    x = np.asarray(samples, dtype=np.float64)
+    if x.ndim == 1:
+        x = x[:, np.newaxis]
+    if x.shape[1] not in (1, 2):
+        return _empty_result("loudness_timeline_only_supported_for_mono_or_stereo")
+    if sample_rate < 8000:
+        return _empty_result("unsupported_sample_rate_for_k_weighting")
+    if not np.all(np.isfinite(x)) or float(np.max(np.abs(x))) <= 1e-12:
+        return _empty_result("digital_silence_or_nonfinite")
+
+    n_frames = x.shape[0]
+    m_win = int(round(0.4 * sample_rate))
+    st_win = int(round(3.0 * sample_rate))
+    hop = max(int(round(hop_ms * sample_rate / 1000.0)), 1)
+
+    if n_frames < m_win:
+        return _empty_result("duration_below_400ms_momentary_window")
+
+    y = _k_weight_signal(x, sample_rate)
+    if y is None:
+        return _empty_result("k_weighting_nonfinite")
+
+    # Sum of channel powers (BS.1770-4 channel weight = 1.0 for mono and stereo)
+    ch_power = np.sum(y * y, axis=1)
+    if not np.all(np.isfinite(ch_power)):
+        return _empty_result("k_weighting_nonfinite")
+    csum = np.concatenate([[0.0], np.cumsum(ch_power, dtype=np.float64)])
+    if not math.isfinite(float(csum[-1])):
+        return _empty_result("k_weighting_nonfinite")
+
+    # Momentary (400 ms) sliding windows, always including the exact trailing full window
+    m_starts = np.arange(0, n_frames - m_win + 1, hop, dtype=np.int64)
+    last_m = n_frames - m_win
+    if m_starts.size == 0 or int(m_starts[-1]) != last_m:
+        m_starts = np.append(m_starts, last_m)
+    m_means = (csum[m_starts + m_win] - csum[m_starts]) / float(m_win)
+    m_lufs = np.where(m_means > 1e-18, -0.691 + 10.0 * np.log10(np.maximum(m_means, 1e-18)), -120.0)
+    m_peak_idx = int(np.argmax(m_lufs))
+    max_m = float(m_lufs[m_peak_idx])
+    max_m_at_s = float(m_starts[m_peak_idx]) / float(sample_rate)
+
+    # Momentary positive jumps between consecutive windows (ignoring near-silence floor < -65 LUFS)
+    max_jump: float | None = None
+    max_jump_at_s: float | None = None
+    if m_lufs.size >= 2:
+        valid_pair = (m_lufs[:-1] > -65.0) & (m_lufs[1:] > -65.0)
+        if np.any(valid_pair):
+            diffs = np.where(valid_pair, m_lufs[1:] - m_lufs[:-1], -1e9)
+            j_idx = int(np.argmax(diffs))
+            if diffs[j_idx] > -1e8:
+                max_jump = round(float(max(diffs[j_idx], 0.0)), 4)
+                max_jump_at_s = round(float(m_starts[j_idx + 1]) / float(sample_rate), 4)
+
+    # Short-term (3.0 s) sliding windows & EBU R128 LRA
+    max_st: float | None = None
+    max_st_at_s: float | None = None
+    lra_lu: float | None = None
+    st_starts_max = np.empty(0, dtype=np.int64)
+    st_lufs_max = np.empty(0, dtype=np.float64)
+    if n_frames >= st_win:
+        # Uniform hop grid for unbiased LRA percentile distribution
+        st_starts_reg = np.arange(0, n_frames - st_win + 1, hop, dtype=np.int64)
+        st_means_reg = (csum[st_starts_reg + st_win] - csum[st_starts_reg]) / float(st_win)
+        st_lufs_reg = np.where(st_means_reg > 1e-18, -0.691 + 10.0 * np.log10(np.maximum(st_means_reg, 1e-18)), -120.0)
+
+        # Include exact trailing window when searching for max short-term peak
+        last_st = n_frames - st_win
+        if st_starts_reg.size == 0 or int(st_starts_reg[-1]) != last_st:
+            st_starts_max = np.append(st_starts_reg, last_st)
+            st_means_max = (csum[st_starts_max + st_win] - csum[st_starts_max]) / float(st_win)
+            st_lufs_max = np.where(st_means_max > 1e-18, -0.691 + 10.0 * np.log10(np.maximum(st_means_max, 1e-18)), -120.0)
+        else:
+            st_starts_max = st_starts_reg
+            st_lufs_max = st_lufs_reg
+
+        st_idx = int(np.argmax(st_lufs_max))
+        st_peak_val = float(st_lufs_max[st_idx])
+        if st_peak_val > -119.0:
+            max_st = round(st_peak_val, 4)
+            max_st_at_s = round(float(st_starts_max[st_idx]) / float(sample_rate), 4)
+
+        # EBU Tech 3342 LRA: absolute gate -70 LUFS, relative gate -20 LU below ungated mean, P95 - P10
+        abs_mask = st_lufs_reg > -70.0
+        if np.any(abs_mask):
+            abs_mean_pow = float(np.mean(st_means_reg[abs_mask]))
+            rel_thresh = -0.691 + 10.0 * math.log10(max(abs_mean_pow, 1e-18)) - 20.0
+            rel_vals = st_lufs_reg[abs_mask & (st_lufs_reg >= rel_thresh)]
+            if rel_vals.size >= 2:
+                lra_lu = round(float(np.percentile(rel_vals, 95) - np.percentile(rel_vals, 10)), 4)
+            elif rel_vals.size == 1:
+                lra_lu = 0.0
+
+    out: dict[str, Any] = {
+        "hop_ms": float(hop_ms),
+        "max_momentary_lufs": round(max_m, 4) if max_m > -119.0 else None,
+        "max_momentary_at_s": round(max_m_at_s, 4) if max_m > -119.0 else None,
+        "max_short_term_lufs": max_st,
+        "max_short_term_at_s": max_st_at_s,
+        "loudness_range_lu": lra_lu,
+        "max_momentary_jump_db": max_jump,
+        "max_momentary_jump_at_s": max_jump_at_s,
+        "note": None if n_frames >= st_win else "duration_below_3s_short_term_window",
+    }
+    if include_series:
+        out["momentary_series"] = [
+            {"at_s": round(float(s) / float(sample_rate), 4), "lufs_m": round(float(v), 3) if v > -119.0 else None}
+            for s, v in zip(m_starts, m_lufs)
+        ]
+        out["short_term_series"] = [
+            {"at_s": round(float(s) / float(sample_rate), 4), "lufs_s": round(float(v), 3) if v > -119.0 else None}
+            for s, v in zip(st_starts_max, st_lufs_max)
+        ]
+    return out
+
+
+def compute_spectral_bands_per_channel(samples: np.ndarray, sample_rate: int) -> list[dict[str, float | None]]:
+    """Compute Welch PSD band levels in dBFS independently for each channel."""
+    x64 = np.asarray(samples, dtype=np.float64)
+    if x64.ndim == 1:
+        x64 = x64[:, np.newaxis]
+    return [compute_spectral_bands(x64[:, c : c + 1], sample_rate) for c in range(x64.shape[1])]
 
 
 def compute_spectral_bands(samples: np.ndarray, sample_rate: int) -> dict[str, float | None]:
@@ -262,6 +443,13 @@ def detect_silence_intervals(
     frame_ms: float = 20.0,
 ) -> list[dict[str, Any]]:
     """Detect contiguous silence intervals below threshold_db lasting at least min_silence_s."""
+    threshold_db = require_finite_num("threshold_db", threshold_db)
+    min_silence_s = require_finite_num("min_silence_s", min_silence_s)
+    frame_ms = require_finite_num("frame_ms", frame_ms)
+    if min_silence_s < 0.0:
+        raise ValidationError(f"min_silence_s must be >= 0, got {min_silence_s}")
+    if frame_ms <= 0.0:
+        raise ValidationError(f"frame_ms must be > 0, got {frame_ms}")
     if buf.frames == 0:
         return []
     win = max(int(round(frame_ms * buf.sample_rate / 1000.0)), 1)
@@ -308,6 +496,12 @@ def detect_active_segments(
     min_segment_s: float = 0.10,
 ) -> list[dict[str, Any]]:
     """Return non-silent segments separated by silence intervals, with optional keep padding."""
+    threshold_db = require_finite_num("threshold_db", threshold_db)
+    min_silence_s = require_finite_num("min_silence_s", min_silence_s)
+    keep_pad_s = require_finite_num("keep_pad_s", keep_pad_s)
+    min_segment_s = require_finite_num("min_segment_s", min_segment_s)
+    if keep_pad_s < 0.0 or min_segment_s < 0.0:
+        raise ValidationError("keep_pad_s and min_segment_s must be >= 0")
     if buf.frames == 0:
         return []
     silences = detect_silence_intervals(buf, threshold_db=threshold_db, min_silence_s=min_silence_s)
@@ -340,6 +534,139 @@ def detect_active_segments(
     return segments
 
 
+def detect_clicks(
+    buf: AudioBuffer,
+    *,
+    threshold_sigma: float = 6.0,
+    max_click_ms: float = 15.0,
+    min_level_db: float = -50.0,
+    merge_gap_ms: float = 5.0,
+) -> list[dict[str, Any]]:
+    """Detect isolated clicks, impulses, or waveform discontinuities independently per channel."""
+    threshold_sigma = require_finite_num("threshold_sigma", threshold_sigma)
+    max_click_ms = require_finite_num("max_click_ms", max_click_ms)
+    min_level_db = require_finite_num("min_level_db", min_level_db)
+    merge_gap_ms = require_finite_num("merge_gap_ms", merge_gap_ms)
+    if threshold_sigma <= 1.0:
+        raise ValidationError(f"threshold_sigma must be > 1.0, got {threshold_sigma}")
+    if max_click_ms <= 0.2 or max_click_ms > 100.0:
+        raise ValidationError(f"max_click_ms must be in (0.2, 100.0], got {max_click_ms}")
+    if merge_gap_ms < 0.0 or merge_gap_ms > 100.0:
+        raise ValidationError(f"merge_gap_ms must be in [0.0, 100.0], got {merge_gap_ms}")
+    if buf.frames < 64:
+        return []
+
+    x64 = buf.samples.astype(np.float64)
+    # 2nd-order finite difference accentuates impulses and sample-level step discontinuities
+    d2 = np.zeros_like(x64)
+    d2[1:-1] = x64[2:] - 2.0 * x64[1:-1] + x64[:-2]
+    abs_d2 = np.abs(d2)
+
+    win = min(max(int(round(0.025 * buf.sample_rate)), 64), buf.frames)
+    hop = max(win // 4, 16)
+    min_lin = 10.0 ** (min_level_db / 20.0)
+    # Bound merge gap on very short buffers so distinct clicks near opposite edges never merge across the clip
+    raw_merge_gap = max(int(round(merge_gap_ms * buf.sample_rate / 1000.0)), 2)
+    merge_gap_f = min(raw_merge_gap, max(buf.frames // 8, 2))
+    max_click_f = max(int(round(max_click_ms * buf.sample_rate / 1000.0)), 4)
+
+    # Detect and group candidate spans independently per channel so one channel's click never contaminates another
+    per_ch_events: list[dict[str, Any]] = []
+    frame_grid = np.arange(buf.frames, dtype=np.float64)
+    for c in range(buf.channels):
+        res_c = abs_d2[:, c]
+        centers: list[int] = []
+        mads: list[float] = []
+        seen_starts: set[int] = set()
+        for raw_s0 in range(0, buf.frames, hop):
+            s0 = min(raw_s0, buf.frames - win)
+            if s0 in seen_starts:
+                continue
+            seen_starts.add(s0)
+            s1 = s0 + win
+            seg = res_c[s0:s1]
+            med = float(np.median(seg))
+            mad = float(np.median(np.abs(seg - med))) * 1.4826
+            centers.append((s0 + s1) // 2)
+            mads.append(max(med + mad, 1e-6))
+        local_scale = np.interp(frame_grid, np.asarray(centers, dtype=np.float64), np.asarray(mads, dtype=np.float64))
+        global_floor = max(float(np.median(res_c)) * 1.4826, 1e-6)
+        scale_c = np.maximum(local_scale, global_floor * 0.5)
+
+        z_c = res_c / scale_c
+        hits = np.flatnonzero((z_c >= threshold_sigma) & (res_c >= min_lin))
+        if hits.size == 0:
+            continue
+
+        spans: list[tuple[int, int]] = []
+        cur_s = int(hits[0])
+        cur_e = int(hits[0]) + 1
+        for h in hits[1:]:
+            hi = int(h)
+            if hi - cur_e <= merge_gap_f:
+                cur_e = hi + 1
+            else:
+                spans.append((cur_s, cur_e))
+                cur_s = hi
+                cur_e = hi + 1
+        spans.append((cur_s, cur_e))
+
+        for f0, f1 in spans:
+            if (f1 - f0) > max_click_f:
+                continue
+            s0 = max(0, f0 - 1)
+            s1 = min(buf.frames, f1 + 1)
+            seg_peak = float(np.max(np.abs(x64[s0:s1, c])))
+            pk_db = linear_to_db(seg_peak)
+            score = float(np.max(z_c[f0:f1]))
+            per_ch_events.append({
+                "start_frame": s0,
+                "end_frame": s1,
+                "channels": [c],
+                "score_sigma": score,
+                "peak_dbfs": pk_db,
+            })
+
+    # Combine strictly simultaneous stereo clicks (same event within <=2 frames) while keeping offset clicks separate
+    per_ch_events.sort(key=lambda e: (e["start_frame"], e["end_frame"], e["channels"][0]))
+    combined: list[dict[str, Any]] = []
+    for ev in per_ch_events:
+        merged_into = False
+        for prev in combined:
+            if (
+                ev["channels"][0] not in prev["channels"]
+                and abs(prev["start_frame"] - ev["start_frame"]) <= 2
+                and abs(prev["end_frame"] - ev["end_frame"]) <= 2
+                and max(prev["start_frame"], ev["start_frame"]) < min(prev["end_frame"], ev["end_frame"])
+            ):
+                prev["start_frame"] = min(prev["start_frame"], ev["start_frame"])
+                prev["end_frame"] = max(prev["end_frame"], ev["end_frame"])
+                prev["channels"] = sorted(set(prev["channels"]) | set(ev["channels"]))
+                prev["score_sigma"] = max(prev["score_sigma"], ev["score_sigma"])
+                if ev["peak_dbfs"] is not None:
+                    prev["peak_dbfs"] = ev["peak_dbfs"] if prev["peak_dbfs"] is None else max(prev["peak_dbfs"], ev["peak_dbfs"])
+                merged_into = True
+                break
+        if not merged_into:
+            combined.append(ev)
+
+    events: list[dict[str, Any]] = []
+    for idx, ev in enumerate(combined):
+        s0, s1 = int(ev["start_frame"]), int(ev["end_frame"])
+        events.append({
+            "index": idx,
+            "start_frame": s0,
+            "end_frame": s1,
+            "channels": ev["channels"],
+            "start_s": round(s0 / buf.sample_rate, 6),
+            "end_s": round(s1 / buf.sample_rate, 6),
+            "duration_ms": round((s1 - s0) * 1000.0 / buf.sample_rate, 3),
+            "score_sigma": round(float(ev["score_sigma"]), 2),
+            "peak_dbfs": round(float(ev["peak_dbfs"]), 2) if ev["peak_dbfs"] is not None else None,
+        })
+    return events
+
+
 def detect_onsets(
     buf: AudioBuffer,
     *,
@@ -349,6 +676,12 @@ def detect_onsets(
     min_level_db: float = -55.0,
 ) -> list[dict[str, Any]]:
     """Detect acoustic onsets / transients using positive log-spectral flux."""
+    hop_ms = require_finite_num("hop_ms", hop_ms)
+    threshold_sigma = require_finite_num("threshold_sigma", threshold_sigma)
+    min_gap_s = require_finite_num("min_gap_s", min_gap_s)
+    min_level_db = require_finite_num("min_level_db", min_level_db)
+    if hop_ms <= 0.0 or threshold_sigma < 0.0 or min_gap_s < 0.0:
+        raise ValidationError("detect_onsets requires hop_ms > 0, threshold_sigma >= 0, min_gap_s >= 0")
     if buf.frames < 256:
         return []
     x64 = buf.samples.astype(np.float64)
@@ -442,6 +775,7 @@ def analyze_buffer(
     silent_frames = sum(s["end_frame"] - s["start_frame"] for s in silences)
     silence_ratio = (silent_frames / buf.frames) if buf.frames else 1.0
 
+    loudness_dyn = compute_loudness_timeline(finite_x, buf.sample_rate, hop_ms=100.0, include_series=False)
     report: dict[str, Any] = {
         "sample_rate": buf.sample_rate,
         "channels": buf.channels,
@@ -453,6 +787,7 @@ def analyze_buffer(
         "true_peak_dbtp": round(tp_db, 4) if tp_db is not None else None,
         "integrated_lufs": round(lufs, 4) if lufs is not None else None,
         "lufs_note": lufs_note,
+        "loudness_dynamics": loudness_dyn,
         "crest_factor_db": round(crest, 4) if crest is not None else None,
         "dc_offset_per_channel": dc_offset,
         "clipped_samples": clipped,
@@ -467,6 +802,12 @@ def analyze_buffer(
         report["spectral_bands_dbfs"] = {
             k: (round(v, 4) if v is not None else None) for k, v in bands.items()
         }
+        if buf.channels == 2:
+            per_ch_b = compute_spectral_bands_per_channel(finite_x, buf.sample_rate)
+            report["spectral_bands_per_channel_dbfs"] = [
+                {k: (round(v, 4) if v is not None else None) for k, v in ch_b.items()}
+                for ch_b in per_ch_b
+            ]
     if buf.channels == 2:
         report["stereo"] = analyze_stereo(buf, window_ms=window_ms, silence_db=silence_db)
     return report

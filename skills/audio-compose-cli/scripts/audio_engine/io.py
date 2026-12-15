@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +166,268 @@ def load_audio(
         buf = map_channels(buf, int(target_channels), mono_to_stereo=mono_to_stereo)
 
     return buf
+
+
+def probe_audio_header(path: Path | str) -> dict[str, Any]:
+    """Read basic stream header metadata without decoding full PCM."""
+    p = Path(path)
+    if not p.exists():
+        raise ValidationError(f"Input audio file not found: {p}")
+    if p.suffix.lower() in NATIVE_READ_EXTS:
+        try:
+            info = sf.info(str(p))
+            return {
+                "sample_rate": int(info.samplerate),
+                "channels": int(info.channels),
+                "frames": int(info.frames),
+                "duration_s": float(info.frames) / float(info.samplerate) if info.samplerate > 0 else 0.0,
+                "format": info.format,
+                "subtype": info.subtype,
+                "seekable": True,
+                "frames_estimated": False,
+            }
+        except Exception:
+            pass
+    # Probe via ffprobe without full PCM decode
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        cmd = [
+            ffprobe,
+            "-v", "warning",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,channels,codec_name,duration,duration_ts,time_base,nb_frames",
+            "-show_entries", "format=duration",
+            "-of", "json",
+            str(p),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        if res.returncode == 0:
+            j = json.loads(res.stdout)
+            streams = j.get("streams") or []
+            if streams:
+                st = streams[0]
+                sr = int(st["sample_rate"])
+                ch = int(st["channels"])
+                codec_name = str(st.get("codec_name", "unknown"))
+                stream_dur = st.get("duration")
+                fmt_dur = (j.get("format") or {}).get("duration")
+                dur_str = stream_dur or fmt_dur
+                dur = float(dur_str) if dur_str is not None else 0.0
+                nb = st.get("nb_frames")
+                dur_ts = st.get("duration_ts")
+                tb = str(st.get("time_base", ""))
+                bitrate_estimated = "estimating duration from bitrate" in (res.stderr or "").lower()
+                # nb_frames on compressed codecs (AAC/MP3/Opus) is codec packet count, NOT PCM sample frames.
+                if codec_name.lower().startswith("pcm_") and nb is not None and str(nb).isdigit() and int(nb) > 0:
+                    frames = int(nb)
+                    frames_estimated = False
+                elif tb == f"1/{sr}" and dur_ts is not None and str(dur_ts).isdigit() and int(dur_ts) > 0 and not bitrate_estimated:
+                    frames = int(dur_ts)
+                    frames_estimated = False
+                elif dur > 0.0:
+                    frames = int(round(dur * sr))
+                    frames_estimated = bool(bitrate_estimated or (stream_dur is None))
+                else:
+                    frames = 0
+                    frames_estimated = True
+                if frames > 0:
+                    return {
+                        "sample_rate": sr,
+                        "channels": ch,
+                        "frames": frames,
+                        "duration_s": frames / float(sr),
+                        "format": codec_name,
+                        "subtype": "FLOAT",
+                        "seekable": False,
+                        "frames_estimated": frames_estimated,
+                    }
+    raise ValidationError(f"Unable to probe non-native audio header without ffprobe: {p}")
+
+
+def load_audio_range(
+    path: Path | str,
+    *,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+) -> tuple[AudioBuffer, dict[str, Any]]:
+    """Bounded range load [start_frame, end_frame) using seekable I/O when available."""
+    p = Path(path)
+    if not p.exists():
+        raise ValidationError(f"Input audio file not found: {p}")
+    if isinstance(start_frame, bool) or not isinstance(start_frame, int):
+        raise ValidationError(f"start_frame must be an integer, got {start_frame!r}")
+    if end_frame is not None and (isinstance(end_frame, bool) or not isinstance(end_frame, int)):
+        raise ValidationError(f"end_frame must be an integer or None, got {end_frame!r}")
+    f0 = int(start_frame)
+    if f0 < 0:
+        raise ValidationError(f"start_frame must be >= 0, got {f0}")
+
+    if p.suffix.lower() in NATIVE_READ_EXTS:
+        opened_native = False
+        try:
+            info = sf.info(str(p))
+            total = int(info.frames)
+            f1 = total if end_frame is None else int(end_frame)
+            if f0 >= f1 or f1 > total:
+                raise ValidationError(f"Invalid frame range [{f0}, {f1}) for {total} total frames")
+            expected_len = f1 - f0
+            with sf.SoundFile(str(p), "r") as f:
+                opened_native = True
+                pos = f.seek(f0)
+                if pos != f0:
+                    raise ValidationError(f"Seek mismatch on {p}: requested frame {f0}, landed at {pos}")
+                data = f.read(expected_len, dtype="float32", always_2d=True)
+            if len(data) != expected_len:
+                raise ValidationError(
+                    f"Short read on {p}: requested {expected_len} frames [{f0}, {f1}), got {len(data)}"
+                )
+            buf = AudioBuffer(
+                samples=data,
+                sample_rate=int(info.samplerate),
+                metadata={
+                    "source_path": str(p),
+                    "decoder": "soundfile_range",
+                    "format": info.format,
+                    "subtype": info.subtype,
+                    "source_total_frames": total,
+                },
+            )
+            return buf, {
+                "start_frame": f0,
+                "end_frame": f1,
+                "source_total_frames": total,
+                "start_s": f0 / float(info.samplerate),
+                "end_s": f1 / float(info.samplerate),
+                "bounded_io": True,
+            }
+        except ValidationError:
+            raise
+        except Exception as exc:
+            if opened_native:
+                raise ValidationError(f"Native bounded read failed for {p}: {exc}") from exc
+
+    # Bounded streaming slice via FFmpeg pipe (never allocates full decoded PCM buffer in RAM)
+    hdr = probe_audio_header(p)
+    sr = int(hdr["sample_rate"])
+    ch = int(hdr["channels"])
+    est_total = int(hdr["frames"])
+    if end_frame is not None and f0 >= int(end_frame):
+        raise ValidationError(f"Invalid frame range [{f0}, {end_frame}) for {p}")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ValidationError(f"ffmpeg is required to read non-native format range: {p}")
+
+    d_cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-v", "error",
+        "-i", str(p),
+        "-map", "0:a:0",
+        "-f", "f32le",
+        "-acodec", "pcm_f32le",
+        "-ac", str(ch),
+        "-ar", str(sr),
+        "pipe:1",
+    ]
+    frame_bytes = 4 * ch
+    chunk_bytes = 65536 * frame_bytes
+    proc = subprocess.Popen(d_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+
+    err_chunks: list[bytes] = []
+    err_cap = 65536
+
+    def _drain_stderr() -> None:
+        total_err = 0
+        while True:
+            chunk = proc.stderr.read(4096)
+            if not chunk:
+                break
+            if total_err < err_cap:
+                err_chunks.append(chunk[: err_cap - total_err])
+                total_err += len(chunk)
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+
+    chunks: list[np.ndarray] = []
+    leftover = b""
+    seen = 0
+    stopped_early = False
+    try:
+        while True:
+            raw = proc.stdout.read(chunk_bytes)
+            if not raw:
+                break
+            buf_bytes = leftover + raw
+            rem = len(buf_bytes) % frame_bytes
+            if rem:
+                leftover = buf_bytes[-rem:]
+                buf_bytes = buf_bytes[:-rem]
+            else:
+                leftover = b""
+            if not buf_bytes:
+                continue
+            arr = np.frombuffer(buf_bytes, dtype="<f4").reshape((-1, ch))
+            blk_start = seen
+            blk_end = seen + len(arr)
+            seen = blk_end
+
+            lo = max(f0, blk_start)
+            hi = blk_end if end_frame is None else min(int(end_frame), blk_end)
+            if hi > lo:
+                chunks.append(arr[lo - blk_start : hi - blk_start].copy())
+            if end_frame is not None and seen >= int(end_frame):
+                stopped_early = True
+                break
+    finally:
+        if stopped_early and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        elif proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        t_err.join(timeout=2)
+
+    if not stopped_early:
+        if leftover:
+            raise ValidationError(f"FFmpeg range decode returned truncated trailing sample bytes ({len(leftover)} B) for {p}")
+        if proc.returncode != 0:
+            err_msg = b"".join(err_chunks).decode("utf-8", "replace").strip()
+            raise ValidationError(f"FFmpeg range decode failed for {p}: {err_msg}")
+
+    out_samples = np.vstack(chunks) if chunks else np.zeros((0, ch), dtype=np.float32)
+    f1 = seen if end_frame is None else int(end_frame)
+    if end_frame is not None and len(out_samples) != (f1 - f0):
+        raise ValidationError(
+            f"Short read on {p}: requested {f1 - f0} frames [{f0}, {f1}), got {len(out_samples)} (decoded total={seen})"
+        )
+    if len(out_samples) == 0:
+        raise ValidationError(f"Invalid frame range [{f0}, {f1}) for {seen} total frames")
+
+    sub = AudioBuffer(
+        samples=out_samples,
+        sample_rate=sr,
+        metadata={
+            "source_path": str(p),
+            "decoder": "ffmpeg_pipe_range",
+            "codec": hdr.get("format", "unknown"),
+            "source_total_frames": seen if not stopped_early else max(est_total, seen),
+        },
+    )
+    return sub, {
+        "start_frame": f0,
+        "end_frame": f1,
+        "source_total_frames": seen if not stopped_early else max(est_total, seen),
+        "start_s": f0 / float(sr),
+        "end_s": f1 / float(sr),
+        "bounded_io": True,
+    }
 
 
 def _apply_tpdf_dither(samples: np.ndarray, bits: int, seed: int) -> np.ndarray:

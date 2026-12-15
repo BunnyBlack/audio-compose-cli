@@ -10,11 +10,11 @@ Reference manual for `audio-compose-cli` (`v0.1.0`).
 | --- | --- | --- |
 | **Buffer layout** | `(frames, channels)` contiguous `float32`; `1.0 = 0 dBFS` | Accumulators, SOS filters, FFT, cross-correlation run in `float64` |
 | **ILD (`ild_db`)** | `20 * log10(RMS_L / RMS_R)` | **Positive (`+dB`) = Left louder**; Negative (`-dB`) = Right louder |
-| **ITD (`itd_ms`)** | `t_right - t_left` via GCC-PHAT | **Positive (`+ms`) = Right delayed (perceived source on Left)**; `null` when correlation confidence `< 0.20` |
-| **Pan (`--pan`)** | `[-1.0, +1.0]` | `-1.0 = full Left`, `0.0 = Center`, `+1.0 = full Right` |
+| **ITD (`itd_ms`)** | `t_right - t_left` via GCC-PHAT | **Positive (`+ms`) = Right delayed (perceived source on Left)**; `null` when correlation confidence `< 0.50` (computed on up to 6 s highest-energy window) |
+| **Pan (`--pan`)** | `[-1.0, +1.0]` | `-1.0 = full Left`, `0.0 = Center`, `+1.0 = full Right`. Note: mono constant-power center pan scales each ear by `0.7071` (`-3.01 dB`), whereas duplicated stereo at center pan stays `1.0` (`0 dB`) |
 | **Sample Peak** | `20 * log10(max(abs(x)))` | Discrete sample amplitude peak in `dBFS` |
 | **True Peak** | 4× polyphase oversampled peak (optionally cross-checked with FFmpeg `ebur128`) | Inter-sample peak in `dBTP`; always verify `<= -1.0 dBTP` before lossy encoding |
-| **Integrated LUFS** | ITU-R BS.1770-4 via `pyloudnorm` | Returns `null` (with `lufs_note`) for digital silence or clips shorter than `0.40s` |
+| **Integrated / Momentary / Short-Term LUFS** | ITU-R BS.1770-4 & EBU Tech 3341/3342 | Integrated (`>= 0.40s`), Momentary (`400 ms` sliding max `max_momentary_lufs`), Short-Term (`3.0 s` sliding max `max_short_term_lufs`), and gated Loudness Range (`loudness_range_lu`) under `loudness_dynamics` |
 | **Local Edit Invariant** | `changed_samples_outside_edit_region == 0` | Enforced on local float WAV edits (e.g., `edit gain --start-s ... --end-s ...`) |
 
 ---
@@ -76,7 +76,15 @@ Top-level keys (unknown keys raise exit code `1`):
           "fade_in_s": 0.5,
           "fade_out_s": 1.0
         }
-      ]
+      ],
+      "ducking": {
+        "source_track": "primary",
+        "threshold_db": -36.0,
+        "reduction_db": 2.5,
+        "ratio": 4.0,
+        "attack_ms": 120.0,
+        "release_ms": 500.0
+      }
     }
   ],
   "master": {
@@ -92,10 +100,14 @@ Top-level keys (unknown keys raise exit code `1`):
   },
   "qa": {
     "max_true_peak_dbtp": -1.0,
+    "max_sample_peak_dbfs": null,
     "max_clipped_samples": 0,
     "require_finite": true,
     "min_lufs": null,
     "max_lufs": null,
+    "max_momentary_lufs": null,
+    "max_short_term_lufs": null,
+    "max_lra_lu": null,
     "min_ild_db": null,
     "max_ild_db": null
   },
@@ -111,12 +123,13 @@ Top-level keys (unknown keys raise exit code `1`):
 3. Per-clip `effects` → `gain_db` → `fade_in_s` / `fade_out_s`
 4. Per-track summation in `float64`
 5. Per-track `effects` → `pan` → linear-in-dB `automation` → track `gain_db`
-6. Master bus summation in `float64` (no implicit track-count division or auto-normalization)
-7. `master.effects` chain
-8. Disk write → readback audit → SHA-256 verification → QA gate check
+6. Optional per-track stereo-linked sidechain `ducking` (keyed off pre-ducking `source_track` buffer)
+7. Master bus summation in `float64` (no implicit track-count division or auto-normalization)
+8. `master.effects` chain
+9. Disk write → readback audit → SHA-256 verification → QA gate check
 
-### Supported Effect Types in Recipes
-`gain`, `highpass`, `lowpass`, `eq`, `match_eq`, `denoise`, `deess`, `compress`, `limit`, `normalize`, `match_rms`, `swap`, `balance`, `pan`, `width`, `ild`, `itd`, `time`.
+### Supported Effect Types in Recipes (Strict Key Validation)
+`gain`, `highpass`, `lowpass`, `eq`, `dynamic_eq`, `match_eq`, `denoise`, `deess`, `declick`, `compress`, `limit`, `normalize`, `match_rms`, `swap`, `balance`, `pan`, `width`, `ild`, `itd`, `time`. Unknown keys inside any effect object raise exit code `1`. Per-clip and per-track effect telemetry (e.g. `triggered`, `max_applied_reduction_db`, `max_gain_reduction_db`) is recorded in `operation.tracks_summary`.
 
 ---
 
@@ -141,30 +154,34 @@ When blending clips recorded on different microphones or rooms:
 
 ### Command-Specific Flags
 - `doctor`: no flags (works even when core audio packages are missing).
-- `inspect`: `--input`, `--window-ms` (250), `--silence-db` (-54), `--ffmpeg-tp-check`, `--probe`, `--json-out`, `--overwrite`.
-- `verify`: `--input`, `--recipe`, `--max-true-peak`, `--max-clipped`, `--min-lufs`, `--max-lufs`, `--min-ild`, `--max-ild`, `--ffmpeg-tp-check`.
+- `inspect`: `--input`, `--window-ms` (250), `--silence-db` (-54), `--stream` (bounded-memory block scan for long files), `--block-s` (10.0), `--ffmpeg-tp-check`, `--probe`, `--json-out`, `--overwrite`.
+- `analyze frames`: `--input`, `--out <jsonl>`, `--window-ms` (100), `--hop-ms` (20), `--highpass-hz` (optional parallel causal highpass analysis), `--bands <json>`, `--block-s` (10.0), `--json-out`, `--overwrite`.
+- `verify`: `--input`, `--recipe`, `--max-true-peak`, `--max-sample-peak`, `--max-clipped`, `--min-lufs`, `--max-lufs`, `--max-momentary-lufs`, `--max-short-term-lufs`, `--max-lra`, `--min-ild`, `--max-ild`, `--ffmpeg-tp-check`.
 - `visualize sheet`: `--input`, `--out`, `--json-out`, `--title`, `--width` (1600), `--height` (1000), `--overwrite`.
-- `edit trim`: `--input`, `--start-s` (0), `--end-s` + common output flags.
+- `edit trim`: `--input`, `--start-s` / `--end-s` OR `--start-frame` / `--end-frame` (seekable bounded I/O on native formats; bounded-memory sequential FFmpeg pipe slicing on non-native formats) + common output flags.
+- `edit export-ranges`: `--input`, `--ranges <ranges.json>`, `--out-dir`, `--ext` (`.wav`), `--subtype`, `--bitrate`, `--dither`, `--seed`, `--json-out`, `--overwrite` (bounded-memory batch slice export — seekable on native formats, sequential FFmpeg pipe on non-native formats — with pre/post source SHA-256 mutation check & atomic rollback).
 - `edit trim-silence`: `--input`, `--threshold-db` (-50), `--keep-pad-s` (0.05), `--mode {both,start,end}` + common output flags.
 - `edit split`: `--input`, `--at <s...>`, `--out-dir`, `--prefix`, `--ext` (`.wav`), `--subtype`, `--bitrate`, `--json-out`, `--overwrite`.
 - `edit split-silence`: `--input`, `--threshold-db` (-50), `--min-silence-s` (0.30), `--keep-pad-s` (0.05), `--min-segment-s` (0.15), `--out-dir`, `--prefix`, `--ext`, `--subtype`, `--bitrate`, `--json-out`, `--overwrite`.
 - `edit fade`: `--input`, `--fade-in-s` (0), `--fade-out-s` (0), `--curve {equal_power,linear,cosine}` + common output flags.
 - `edit pad`: `--input`, `--before-s` (0), `--after-s` (0) + common output flags.
-- `edit gain`: `--input`, `--gain-db`, `--start-s`, `--end-s` + common output flags.
+- `edit gain`: `--input`, `--gain-db`, `--start-s`, `--end-s`, `--fade-ms` (0, smooth cosine ramp inside local region) + common output flags.
 - `edit concat`: `--inputs <p...>`, `--crossfade-s` (0), `--gap-s` (0), `--curve {equal_power,linear,cosine}`, `--sample-rate`, `--allow-resample` + common output flags.
 - `edit resample`: `--input`, `--sample-rate`, `--quality {QQ,LQ,MQ,HQ,VHQ}` + common output flags.
 - `timeline validate`: `--recipe`.
 - `timeline preview`: `--recipe`, `--out <sheet.png>`, `--audio-out <preview.wav>` + common output flags.
 - `timeline render`: `--recipe`, `--out <final.wav>`, `--sheet-out <optional.png>` + common output flags.
 - `mix overlay`: `--base`, `--overlay`, `--at-s` (0), `--base-gain-db` (0), `--overlay-gain-db` (0), `--fade-in-s` (0), `--fade-out-s` (0), `--sample-rate`, `--allow-resample` + common output flags.
-- `tone highpass` / `tone lowpass`: `--input`, `--cutoff-hz`, `--order` (4), `--zero-phase` + common output flags.
-- `tone eq`: `--input`, `--frequency-hz`, `--gain-db`, `--q` (1.0), `--filter-type {peaking,lowshelf,highshelf}` + common output flags.
+- `tone highpass` / `tone lowpass`: `--input`, `--cutoff-hz`, `--order` (4), `--zero-phase`, `--channels {both,left,right,mid,side}` (`both`) + common output flags.
+- `tone eq`: `--input`, `--frequency-hz`, `--gain-db`, `--q` (1.0), `--filter-type {peaking,lowshelf,highshelf}`, `--channels {both,left,right,mid,side}` (`both`) + common output flags.
+- `tone dynamic-eq`: `--input`, `--frequency-hz`, `--q` (default `2.0` for `peaking`, monotonic `0.7071` max for `lowshelf`/`highshelf`), `--threshold-db` (-24), `--ratio` (3.0), `--range-db` (-6.0, negative=cut / positive=boost), `--attack-ms` (5.0), `--release-ms` (60.0), `--filter-type {peaking,lowshelf,highshelf}`, `--detect-low-hz`, `--detect-high-hz`, `--channels {both,left,right,mid,side}` (`both`) + common output flags.
 - `tone fingerprint`: `--input`, `--out`, `--bands-per-octave` (3), `--overwrite`.
 - `tone match-eq`: `--input`, `--reference`, `--strength` (0.75), `--max-gain-db` (6.0), `--min-freq-hz` (60), `--max-freq-hz` (16000), `--fir-taps` (1025) + common output flags.
-- `restore denoise`: `--input`, `--noise-clip`, `--noise-start-s`, `--noise-end-s`, `--prop-decrease` (0.70), `--threshold-sigma` (1.5), `--protect-above-hz` + common output flags.
-- `restore deess`: `--input`, `--low-hz` (4500), `--high-hz` (9500), `--threshold-db` (-24), `--ratio` (4.0), `--max-reduction-db` (6.0) + common output flags.
+- `restore denoise`: `--input`, `--noise-clip`, `--noise-start-s`, `--noise-end-s`, `--prop-decrease` (0.70), `--threshold-sigma` (1.5), `--protect-above-hz`, `--stereo-linked` (share one STFT mask across L/R to preserve stereo ILD) + common output flags.
+- `restore deess`: `--input`, `--low-hz` (4500), `--high-hz` (9500), `--threshold-db` (-24), `--ratio` (4.0), `--max-reduction-db` (6.0), `--attack-ms` (3.0), `--release-ms` (40.0) + common output flags.
+- `restore declick`: `--input`, `--regions` (optional JSON from `events clicks` or `[start_s, end_s]` spans; strict non-bool integers for frame spans), `--threshold-sigma` (6.0), `--max-click-ms` (15.0), `--min-level-db` (-50.0), `--pad-ms` (0.5), `--diff-out` (optional lossless float32 `.wav` residual written atomically in the main transaction) + common output flags.
 - `dynamics normalize`: `--input`, `--target-lufs` (-23), `--peak-ceiling` (-1.0), `--no-clamp-peak` + common output flags.
-- `dynamics match-rms`: `--input`, `--target-rms-dbfs`, `--peak-ceiling` (-1.0) + common output flags.
+- `dynamics match-rms`: `--input`, `--target-rms-dbfs`, `--peak-ceiling` (-1.0), `--active-threshold-db` (optional active-window gate), `--channel {all,left,right,max}` (`all`) + common output flags.
 - `dynamics compress`: `--input`, `--threshold-db` (-20), `--ratio` (3.0), `--knee-db` (6.0), `--attack-ms` (10), `--release-ms` (120), `--makeup-db` (0) + common output flags.
 - `dynamics limit`: `--input`, `--ceiling-dbtp` (-1.0), `--lookahead-ms` (5.0), `--release-ms` (60.0) + common output flags.
 - `stereo swap`: `--input` + common output flags.
@@ -177,6 +194,7 @@ When blending clips recorded on different microphones or rooms:
 - `time pitch`: `--input`, `--semitones`, `--formant {preserved,shifted}`, `--channels {auto,apart,together}` (default `auto`) + common output flags.
 - `events silence`: `--input`, `--threshold-db` (-50), `--min-silence-s` (0.25), `--out`, `--overwrite`.
 - `events onset`: `--input`, `--hop-ms` (10), `--threshold-sigma` (2.0), `--min-gap-s` (0.12), `--min-level-db` (-55), `--out`, `--overwrite`.
+- `events clicks`: `--input`, `--threshold-sigma` (6.0), `--max-click-ms` (15.0), `--min-level-db` (-50.0), `--merge-gap-ms` (5.0), `--out`, `--overwrite`.
 - `media extract`: `--input`, `--out`, `--sample-rate`, `--subtype {FLOAT,PCM_24,PCM_16,PCM_32}`, `--overwrite`.
 - `media mux`: `--video`, `--audio`, `--out`, `--offset-s` (0), `--audio-codec` (`aac`), `--audio-bitrate` (`256k`), `--shortest`, `--overwrite`.
 - `media still-video`: `--image`, `--audio`, `--out`, `--fps` (24), `--audio-codec` (`aac`), `--audio-bitrate` (`256k`), `--chapters`, `--overwrite`.
@@ -194,4 +212,4 @@ When blending clips recorded on different microphones or rooms:
 - **`Output path already exists`**: Pass `--overwrite` to replace an existing output (inputs can never be overwritten).
 - **Exit code `2` (`quality_gate_failed`)**: Read `violations` and `suggest` in the returned JSON, adjust gain/limiter/balance, and re-run from the original sources.
 - **`integrated_lufs: null`**: Normal for digital silence or clips shorter than `0.40s` (BS.1770-4 gating block size); inspect `lufs_note` and `rms_dbfs`.
-- **`itd_ms: null`**: Signal is mono, silent, uncorrelated noise, or periodic with low GCC-PHAT confidence (`itd_confidence < 0.20`).
+- **`itd_ms: null`**: Signal is mono, silent, uncorrelated noise, or periodic with low GCC-PHAT confidence (`itd_confidence < 0.50`).

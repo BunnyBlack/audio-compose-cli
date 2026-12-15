@@ -6,6 +6,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import math
 import platform
 import re
 import shutil
@@ -161,17 +162,31 @@ def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
     jout = Path(args.json_out) if args.json_out else None
     if jout is not None:
         validate_distinct_paths([in_path], [jout], allow_overwrite=args.overwrite)
-    buf = eng.load_audio(in_path)
-    metrics = eng.analyze_buffer(buf, window_ms=args.window_ms, silence_db=args.silence_db, include_bands=True)
+    input_sha_before = eng.sha256_file(in_path)
+    if getattr(args, "stream", False):
+        metrics = eng.inspect_audio_streaming(
+            in_path,
+            block_s=args.block_s,
+            window_ms=args.window_ms,
+            silence_db=args.silence_db,
+        )
+    else:
+        buf = eng.load_audio(in_path)
+        metrics = eng.analyze_buffer(buf, window_ms=args.window_ms, silence_db=args.silence_db, include_bands=True)
     if args.ffmpeg_tp_check:
         metrics.update(eng.measure_ebur128_ffmpeg(in_path))
     probe = eng.ffprobe_media(in_path) if args.probe else None
+    input_sha_after = eng.sha256_file(in_path)
+    if input_sha_after != input_sha_before:
+        raise eng.ValidationError(
+            f"Input file {in_path} changed during inspect ({input_sha_before[:12]} -> {input_sha_after[:12]})"
+        )
     report: dict[str, Any] = {
         "status": "ok",
         "command": "inspect",
         "schema_version": SCHEMA_VERSION,
         "input_path": in_path.resolve().as_posix(),
-        "sha256": eng.sha256_file(in_path),
+        "sha256": input_sha_before,
         "metrics": metrics,
         "ffprobe": probe,
     }
@@ -200,12 +215,20 @@ def _cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
         qa.update(rec.get("qa") or {})
     if args.max_true_peak is not None:
         qa["max_true_peak_dbtp"] = args.max_true_peak
+    if args.max_sample_peak is not None:
+        qa["max_sample_peak_dbfs"] = args.max_sample_peak
     if args.max_clipped is not None:
         qa["max_clipped_samples"] = args.max_clipped
     if args.min_lufs is not None:
         qa["min_lufs"] = args.min_lufs
     if args.max_lufs is not None:
         qa["max_lufs"] = args.max_lufs
+    if args.max_momentary_lufs is not None:
+        qa["max_momentary_lufs"] = args.max_momentary_lufs
+    if args.max_short_term_lufs is not None:
+        qa["max_short_term_lufs"] = args.max_short_term_lufs
+    if args.max_lra is not None:
+        qa["max_lra_lu"] = args.max_lra
     if args.min_ild is not None:
         qa["min_ild_db"] = args.min_ild
     if args.max_ild is not None:
@@ -310,6 +333,315 @@ def _run_single_input_transform(
         edit_regions_frames=edit_regions,
         cross_check_ffmpeg=args.ffmpeg_tp_check,
     )
+
+
+def _cmd_analyze_frames(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    from audio_engine.model import file_transaction, validate_distinct_paths
+
+    in_path = Path(args.input)
+    out_path = Path(args.out)
+    jout = Path(args.json_out) if args.json_out else None
+    all_outputs = [out_path] + ([jout] if jout is not None else [])
+    all_inputs = [in_path]
+    bands = None
+    if args.bands:
+        bp = Path(args.bands)
+        if not bp.exists():
+            raise eng.ValidationError(f"Bands JSON file not found: {bp}")
+        all_inputs.append(bp)
+        bdata = json.loads(bp.read_text(encoding="utf-8"))
+        bands = bdata.get("bands", bdata) if isinstance(bdata, dict) else bdata
+    validate_distinct_paths(all_inputs, all_outputs, allow_overwrite=args.overwrite)
+
+    input_sha_before = eng.sha256_file(in_path)
+    with file_transaction(all_outputs):
+        meta = eng.analyze_frames_streaming(
+            in_path,
+            out_path=out_path,
+            window_ms=args.window_ms,
+            hop_ms=args.hop_ms,
+            highpass_hz=args.highpass_hz,
+            bands=bands,
+            block_s=args.block_s,
+        )
+        input_sha_after = eng.sha256_file(in_path)
+        if input_sha_after != input_sha_before:
+            raise eng.ValidationError(
+                f"Input file {in_path} changed during frame analysis ({input_sha_before[:12]} -> {input_sha_after[:12]})"
+            )
+        report: dict[str, Any] = {
+            "status": "ok",
+            "command": "analyze frames",
+            "schema_version": SCHEMA_VERSION,
+            "input_path": in_path.resolve().as_posix(),
+            "input_sha256": input_sha_before,
+            "output_path": out_path.resolve().as_posix(),
+            "output_sha256": eng.sha256_file(out_path),
+            "analysis": meta,
+        }
+        if jout is not None:
+            report["json_out"] = jout.resolve().as_posix()
+            jout.write_text(eng.dumps_strict_json(report) + "\n", encoding="utf-8")
+    return report
+
+
+def _cmd_edit_trim_bounded(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    from audio_engine.model import sec_to_frames
+
+    in_path = Path(args.input)
+    out_path = Path(args.out)
+    json_out = Path(args.json_out) if args.json_out else None
+
+    use_frames = (args.start_frame is not None) or (args.end_frame is not None)
+    if use_frames and (args.start_s is not None or args.end_s is not None):
+        raise eng.ValidationError("Specify either --start-frame/--end-frame or --start-s/--end-s, not both")
+
+    hdr = eng.probe_audio_header(in_path)
+    sr = int(hdr["sample_rate"])
+    total = int(hdr["frames"])
+
+    if use_frames:
+        f0 = 0 if args.start_frame is None else int(args.start_frame)
+        f1_req: int | None = None if args.end_frame is None else int(args.end_frame)
+    else:
+        s0 = 0.0 if args.start_s is None else float(args.start_s)
+        if not math.isfinite(s0) or s0 < 0.0:
+            raise eng.ValidationError(f"--start-s must be finite and >= 0, got {s0}")
+        if args.end_s is not None:
+            s1 = float(args.end_s)
+            if not math.isfinite(s1) or s1 <= s0:
+                raise eng.ValidationError(f"--end-s ({s1}) must be finite and strictly greater than --start-s ({s0})")
+            f1_req = sec_to_frames(s1, sr)
+        else:
+            f1_req = None
+        f0 = sec_to_frames(s0, sr)
+
+    out_buf, op_meta = eng.load_audio_range(in_path, start_frame=f0, end_frame=f1_req)
+    f1 = int(op_meta["end_frame"])
+    actual_total = int(op_meta.get("source_total_frames", total))
+    before = {
+        "sample_rate": sr,
+        "channels": int(hdr["channels"]),
+        "frames": actual_total,
+        "duration_s": round(actual_total / float(sr), 6) if sr > 0 else round(float(hdr["duration_s"]), 6),
+        "bounded_read": bool(op_meta["bounded_io"]),
+    }
+    return eng.write_audio_with_audit(
+        command="edit trim",
+        out_buf=out_buf,
+        out_path=out_path,
+        json_out=json_out,
+        input_paths=[in_path],
+        before_metrics=before,
+        recipe={
+            "command": "edit trim",
+            "input": in_path.resolve().as_posix(),
+            "start_frame": f0,
+            "end_frame": f1,
+            "start_s": op_meta["start_s"],
+            "end_s": op_meta["end_s"],
+        },
+        operation_meta=op_meta,
+        subtype=args.subtype,
+        bitrate=args.bitrate,
+        dither=args.dither,
+        seed=args.seed,
+        allow_overwrite=args.overwrite,
+        qa_rules=_qa_from_args(args),
+        cross_check_ffmpeg=args.ffmpeg_tp_check,
+    )
+
+
+_ALLOWED_EXPORT_EXTS = {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".aac", ".opus"}
+_LOSSLESS_EXPORT_EXTS = {".wav", ".flac"}
+
+
+def _require_strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer (not bool/float), got {val!r}")
+    return int(val)
+
+
+def _cmd_edit_export_ranges(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    from audio_engine.model import file_transaction, validate_distinct_paths
+
+    in_path = Path(args.input)
+    ranges_path = Path(args.ranges)
+    out_dir = Path(args.out_dir)
+    if not ranges_path.exists():
+        raise eng.ValidationError(f"Ranges file not found: {ranges_path}")
+
+    raw_ext = str(args.ext).strip().lower()
+    ext = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
+    if ext not in _ALLOWED_EXPORT_EXTS:
+        raise eng.ValidationError(f"Unsupported --ext {args.ext!r}; allowed: {sorted(_ALLOWED_EXPORT_EXTS)}")
+
+    rdata = json.loads(ranges_path.read_text(encoding="utf-8"))
+    if not isinstance(rdata, dict) or not isinstance(rdata.get("ranges"), list) or not rdata["ranges"]:
+        raise eng.ValidationError("Ranges JSON must be an object with a non-empty 'ranges' list")
+
+    hdr = eng.probe_audio_header(in_path)
+    sr = int(hdr["sample_rate"])
+    ch = int(hdr["channels"])
+    total = int(hdr["frames"])
+
+    out_dir_resolved = out_dir.resolve()
+    parsed: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    out_files: list[Path] = []
+
+    for idx, item in enumerate(rdata["ranges"]):
+        if not isinstance(item, dict):
+            raise eng.ValidationError(f"ranges[{idx}] must be an object")
+        rid = str(item.get("id") or f"range_{idx+1:04d}").strip()
+        if not rid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", rid) or ".." in rid:
+            raise eng.ValidationError(f"Invalid range id at ranges[{idx}]: {rid!r}")
+        if rid in seen_ids:
+            raise eng.ValidationError(f"Duplicate range id: {rid!r}")
+        seen_ids.add(rid)
+
+        if "start_frame" not in item or "end_frame" not in item:
+            raise eng.ValidationError(f"ranges[{idx}] ({rid}) requires integer 'start_frame' and 'end_frame'")
+        try:
+            f0 = _require_strict_int(item["start_frame"], f"ranges[{idx}].start_frame")
+            f1 = _require_strict_int(item["end_frame"], f"ranges[{idx}].end_frame")
+            pad_b = _require_strict_int(item.get("pad_before_frames", 0), f"ranges[{idx}].pad_before_frames")
+            pad_a = _require_strict_int(item.get("pad_after_frames", 0), f"ranges[{idx}].pad_after_frames")
+        except ValueError as exc:
+            raise eng.ValidationError(str(exc)) from exc
+
+        if f0 < 0 or f1 > total or f0 >= f1 or pad_b < 0 or pad_a < 0:
+            raise eng.ValidationError(
+                f"Invalid frame bounds in ranges[{idx}] ({rid}): [{f0}, {f1}) pad=({pad_b},{pad_a}) for total={total}"
+            )
+        rf0 = max(0, f0 - pad_b)
+        rf1 = min(total, f1 + pad_a)
+        gain_db = float(item.get("gain_db", 0.0))
+        fade_in_s = float(item.get("fade_in_s", 0.0))
+        fade_out_s = float(item.get("fade_out_s", 0.0))
+        fade_curve = str(item.get("fade_curve", "equal_power"))
+        if not (math.isfinite(gain_db) and math.isfinite(fade_in_s) and math.isfinite(fade_out_s)):
+            raise eng.ValidationError(f"Non-finite gain/fade in ranges[{idx}] ({rid})")
+        if fade_in_s < 0.0 or fade_out_s < 0.0:
+            raise eng.ValidationError(f"Negative fade_in_s/fade_out_s in ranges[{idx}] ({rid})")
+
+        out_f = (out_dir / f"{rid}{ext}").resolve()
+        try:
+            out_f.relative_to(out_dir_resolved)
+        except ValueError as exc:
+            raise eng.ValidationError(f"Output path escapes --out-dir: {out_f}") from exc
+        out_files.append(out_f)
+        parsed.append({
+            "id": rid,
+            "requested_start_frame": f0,
+            "requested_end_frame": f1,
+            "actual_start_frame": rf0,
+            "actual_end_frame": rf1,
+            "expected_frames": rf1 - rf0,
+            "gain_db": gain_db,
+            "fade_in_s": fade_in_s,
+            "fade_out_s": fade_out_s,
+            "fade_curve": fade_curve,
+            "out_path": out_f,
+        })
+
+    manifest_path = Path(args.json_out) if args.json_out else (out_dir / f"{in_path.stem}_ranges.json")
+    validate_distinct_paths([in_path, ranges_path], out_files + [manifest_path], allow_overwrite=args.overwrite)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    input_sha_before = eng.sha256_file(in_path)
+
+    exported: list[dict[str, Any]] = []
+    with file_transaction(out_files + [manifest_path]):
+        for spec in parsed:
+            seg_buf, _ = eng.load_audio_range(
+                in_path, start_frame=spec["actual_start_frame"], end_frame=spec["actual_end_frame"]
+            )
+            if abs(spec["gain_db"]) > 1e-9:
+                seg_buf, _ = eng.apply_gain(seg_buf, spec["gain_db"])
+            if spec["fade_in_s"] > 0.0 or spec["fade_out_s"] > 0.0:
+                seg_buf, _ = eng.apply_fade(
+                    seg_buf,
+                    fade_in_s=spec["fade_in_s"],
+                    fade_out_s=spec["fade_out_s"],
+                    curve=spec["fade_curve"],
+                )
+            eng.save_audio(
+                seg_buf,
+                spec["out_path"],
+                subtype=args.subtype,
+                bitrate=args.bitrate,
+                dither=args.dither,
+                seed=args.seed,
+            )
+            reloaded = eng.load_audio(spec["out_path"])
+            if reloaded.sample_rate != sr or reloaded.channels != ch:
+                raise eng.ValidationError(
+                    f"Readback format mismatch for {spec['id']}: got {reloaded.sample_rate}Hz/{reloaded.channels}ch, "
+                    f"expected {sr}Hz/{ch}ch"
+                )
+            if ext in _LOSSLESS_EXPORT_EXTS:
+                if reloaded.frames != spec["expected_frames"]:
+                    raise eng.ValidationError(
+                        f"Readback frame count mismatch for {spec['id']}: got {reloaded.frames}, expected {spec['expected_frames']}"
+                    )
+            else:
+                # Lossy codecs may add priming/padding frames, never silently drop >=5% or >1152 frames.
+                max_short = min(1152, int(round(spec["expected_frames"] * 0.05)))
+                max_pad = max(3500, int(round(0.08 * sr)))
+                min_ok = max(1, spec["expected_frames"] - max_short)
+                if reloaded.frames < min_ok:
+                    raise eng.ValidationError(
+                        f"Lossy readback truncated for {spec['id']}: got {reloaded.frames}, expected >= {min_ok} (requested {spec['expected_frames']})"
+                    )
+                if reloaded.frames > spec["expected_frames"] + max_pad:
+                    raise eng.ValidationError(
+                        f"Lossy readback unexpectedly long for {spec['id']}: got {reloaded.frames}, expected <= {spec['expected_frames'] + max_pad}"
+                    )
+            m = eng.analyze_buffer(reloaded, include_bands=False)
+            exported.append({
+                "id": spec["id"],
+                "path": spec["out_path"].resolve().as_posix(),
+                "requested_start_frame": spec["requested_start_frame"],
+                "requested_end_frame": spec["requested_end_frame"],
+                "actual_start_frame": spec["actual_start_frame"],
+                "actual_end_frame": spec["actual_end_frame"],
+                "frames": reloaded.frames,
+                "duration_s": round(reloaded.duration_s, 6),
+                "gain_db": spec["gain_db"],
+                "sha256": eng.sha256_file(spec["out_path"]),
+                "pcm_sha256": eng.sha256_pcm(reloaded.samples),
+                "rms_dbfs": m["rms_dbfs"],
+                "sample_peak_dbfs": m["sample_peak_dbfs"],
+                "true_peak_dbtp": m["true_peak_dbtp"],
+                "ild_db": (m.get("stereo") or {}).get("ild_db"),
+            })
+
+        # Verify source file was not mutated mid-batch
+        input_sha_after = eng.sha256_file(in_path)
+        if input_sha_after != input_sha_before:
+            raise eng.ValidationError(
+                f"Input file {in_path} changed during batch export ({input_sha_before[:12]} -> {input_sha_after[:12]})"
+            )
+
+        report = {
+            "status": "ok",
+            "command": "edit export-ranges",
+            "schema_version": SCHEMA_VERSION,
+            "input_path": in_path.resolve().as_posix(),
+            "input_sha256": input_sha_before,
+            "sample_rate": sr,
+            "channels": ch,
+            "source_total_frames": total,
+            "out_dir": out_dir_resolved.as_posix(),
+            "json_out": manifest_path.resolve().as_posix(),
+            "exported_count": len(exported),
+            "exports": exported,
+        }
+        manifest_path.write_text(eng.dumps_strict_json(report) + "\n", encoding="utf-8")
+    return report
 
 
 def _cmd_edit_split(args: argparse.Namespace, *, by_silence: bool) -> dict[str, Any]:
@@ -580,6 +912,79 @@ def _cmd_tone_match_eq(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _cmd_restore_declick(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+
+    in_path = Path(args.input)
+    out_path = Path(args.out)
+    json_out = Path(args.json_out) if args.json_out else None
+    diff_path = Path(args.diff_out) if args.diff_out else None
+    extra_inputs: list[Path] = []
+    parsed_regions: list[tuple[int, int]] | None = None
+
+    buf = eng.load_audio(in_path)
+    before = eng.analyze_buffer(buf, include_bands=False)
+
+    if args.regions:
+        rp = Path(args.regions)
+        if not rp.exists():
+            raise eng.ValidationError(f"Regions file not found: {rp}")
+        extra_inputs.append(rp)
+        rdata = json.loads(rp.read_text(encoding="utf-8"))
+        items = rdata.get("events", rdata.get("regions", rdata)) if isinstance(rdata, dict) else rdata
+        if not isinstance(items, list):
+            raise eng.ValidationError("Regions JSON must be a list or an object with 'events'/'regions' list")
+        parsed_regions = eng.parse_click_regions(
+            items, buf.sample_rate, total_frames=buf.frames, total_channels=buf.channels
+        )
+
+    out_buf, op_meta = eng.repair_clicks(
+        buf,
+        regions=parsed_regions,
+        threshold_sigma=args.threshold_sigma,
+        max_click_ms=args.max_click_ms,
+        min_level_db=args.min_level_db,
+        pad_ms=args.pad_ms,
+        return_diff=diff_path is not None,
+    )
+    diff_buf = op_meta.pop("_diff_buffer", None)
+
+    edit_regions = [(int(r[0]), int(r[1])) for r in op_meta["edit_regions_frames"]]
+    edit_regions_per_ch = op_meta.get("edit_regions_per_channel")
+
+    return eng.write_audio_with_audit(
+        command="restore declick",
+        out_buf=out_buf,
+        out_path=out_path,
+        json_out=json_out,
+        input_paths=[in_path] + extra_inputs,
+        before_metrics=before,
+        recipe={
+            "command": "restore declick",
+            "input": in_path.resolve().as_posix(),
+            "regions": Path(args.regions).resolve().as_posix() if args.regions else None,
+            "threshold_sigma": args.threshold_sigma,
+            "max_click_ms": args.max_click_ms,
+            "min_level_db": args.min_level_db,
+            "pad_ms": args.pad_ms,
+            "diff_out": diff_path.resolve().as_posix() if diff_path else None,
+        },
+        operation_meta=op_meta,
+        subtype=args.subtype,
+        bitrate=args.bitrate,
+        dither=args.dither,
+        seed=args.seed,
+        allow_overwrite=args.overwrite,
+        qa_rules=_qa_from_args(args),
+        input_buf_for_invariance=buf,
+        edit_regions_frames=edit_regions,
+        edit_regions_per_channel=edit_regions_per_ch,
+        diff_buf=diff_buf,
+        diff_out=diff_path,
+        cross_check_ffmpeg=args.ffmpeg_tp_check,
+    )
+
+
 def _cmd_events(args: argparse.Namespace, *, kind: str) -> dict[str, Any]:
     eng = _load_engine()
     from audio_engine.model import file_transaction, validate_distinct_paths
@@ -592,6 +997,15 @@ def _cmd_events(args: argparse.Namespace, *, kind: str) -> dict[str, Any]:
     if kind == "silence":
         events = eng.detect_silence_intervals(buf, threshold_db=args.threshold_db, min_silence_s=args.min_silence_s)
         cmd_name = "events silence"
+    elif kind == "clicks":
+        events = eng.detect_clicks(
+            buf,
+            threshold_sigma=args.threshold_sigma,
+            max_click_ms=args.max_click_ms,
+            min_level_db=args.min_level_db,
+            merge_gap_ms=args.merge_gap_ms,
+        )
+        cmd_name = "events clicks"
     else:
         events = eng.detect_onsets(
             buf,
@@ -744,20 +1158,41 @@ def build_parser() -> JsonArgumentParser:
     p_ins.add_argument("--input", required=True)
     p_ins.add_argument("--window-ms", type=float, default=250.0)
     p_ins.add_argument("--silence-db", type=float, default=-54.0)
+    p_ins.add_argument("--stream", action="store_true", help="Use bounded-memory streaming inspection for long files")
+    p_ins.add_argument("--block-s", type=float, default=10.0, help="Block duration in seconds for --stream mode")
     p_ins.add_argument("--ffmpeg-tp-check", action="store_true")
     p_ins.add_argument("--probe", action="store_true", help="Include raw ffprobe metadata")
     p_ins.add_argument("--json-out", default=None)
     p_ins.add_argument("--overwrite", action="store_true")
     p_ins.set_defaults(handler=_cmd_inspect)
 
+    # analyze
+    p_an = sub.add_parser("analyze", help="Streaming time-series acoustic measurements")
+    an_sub = p_an.add_subparsers(dest="action", required=True)
+    p_af = an_sub.add_parser("frames", help="Stream windowed frame telemetry (RMS, bands, ILD, corr, flux) to JSONL")
+    p_af.add_argument("--input", required=True)
+    p_af.add_argument("--out", required=True, help="Output JSONL file path")
+    p_af.add_argument("--window-ms", type=float, default=100.0)
+    p_af.add_argument("--hop-ms", type=float, default=20.0)
+    p_af.add_argument("--highpass-hz", type=float, default=None, help="Optional parallel causal highpass analysis cutoff")
+    p_af.add_argument("--bands", default=None, help="Optional custom band definitions JSON file")
+    p_af.add_argument("--block-s", type=float, default=10.0)
+    p_af.add_argument("--json-out", default=None)
+    p_af.add_argument("--overwrite", action="store_true")
+    p_af.set_defaults(handler=_cmd_analyze_frames)
+
     # verify
     p_ver = sub.add_parser("verify", help="Verify an audio file against QA gates (exit code 2 on violation)")
     p_ver.add_argument("--input", required=True)
     p_ver.add_argument("--recipe", default=None, help="Optional recipe or previous JSON report with qa rules")
     p_ver.add_argument("--max-true-peak", type=float, default=None)
+    p_ver.add_argument("--max-sample-peak", type=float, default=None)
     p_ver.add_argument("--max-clipped", type=int, default=None)
     p_ver.add_argument("--min-lufs", type=float, default=None)
     p_ver.add_argument("--max-lufs", type=float, default=None)
+    p_ver.add_argument("--max-momentary-lufs", type=float, default=None)
+    p_ver.add_argument("--max-short-term-lufs", type=float, default=None)
+    p_ver.add_argument("--max-lra", type=float, default=None)
     p_ver.add_argument("--min-ild", type=float, default=None)
     p_ver.add_argument("--max-ild", type=float, default=None)
     p_ver.add_argument("--ffmpeg-tp-check", action="store_true")
@@ -780,17 +1215,27 @@ def build_parser() -> JsonArgumentParser:
     p_ed = sub.add_parser("edit", help="Sample-accurate editing primitives")
     ed_sub = p_ed.add_subparsers(dest="action", required=True)
 
-    p_tr = ed_sub.add_parser("trim", help="Trim audio to [start_s, end_s)")
+    p_tr = ed_sub.add_parser("trim", help="Trim audio to [start_s, end_s) or [start_frame, end_frame) with bounded I/O")
     p_tr.add_argument("--input", required=True)
-    p_tr.add_argument("--start-s", type=float, default=0.0)
+    p_tr.add_argument("--start-s", type=float, default=None)
     p_tr.add_argument("--end-s", type=float, default=None)
+    p_tr.add_argument("--start-frame", type=int, default=None)
+    p_tr.add_argument("--end-frame", type=int, default=None)
     _add_common_output_args(p_tr)
-    p_tr.set_defaults(
-        handler=lambda a: _run_single_input_transform(
-            "edit trim", a, lambda e, b: e.trim_audio(b, start_s=a.start_s, end_s=a.end_s),
-            recipe_extra={"start_s": a.start_s, "end_s": a.end_s},
-        )
-    )
+    p_tr.set_defaults(handler=_cmd_edit_trim_bounded)
+
+    p_er = ed_sub.add_parser("export-ranges", help="Batch export [start_frame, end_frame) slices via bounded seekable I/O")
+    p_er.add_argument("--input", required=True)
+    p_er.add_argument("--ranges", required=True, help="JSON manifest containing 'ranges' array")
+    p_er.add_argument("--out-dir", required=True)
+    p_er.add_argument("--ext", default=".wav")
+    p_er.add_argument("--subtype", default="FLOAT")
+    p_er.add_argument("--bitrate", default="256k")
+    p_er.add_argument("--dither", choices=["none", "tpdf"], default="none")
+    p_er.add_argument("--seed", type=int, default=0)
+    p_er.add_argument("--json-out", default=None)
+    p_er.add_argument("--overwrite", action="store_true")
+    p_er.set_defaults(handler=_cmd_edit_export_ranges)
 
     p_ts = ed_sub.add_parser("trim-silence", help="Trim leading/trailing silence")
     p_ts.add_argument("--input", required=True)
@@ -863,11 +1308,12 @@ def build_parser() -> JsonArgumentParser:
     p_gn.add_argument("--gain-db", type=float, required=True)
     p_gn.add_argument("--start-s", type=float, default=None)
     p_gn.add_argument("--end-s", type=float, default=None)
+    p_gn.add_argument("--fade-ms", type=float, default=0.0, help="Smooth boundary ramp duration (ms) for local gain edits")
     _add_common_output_args(p_gn)
     p_gn.set_defaults(
         handler=lambda a: _run_single_input_transform(
-            "edit gain", a, lambda e, b: e.apply_gain(b, a.gain_db, start_s=a.start_s, end_s=a.end_s),
-            recipe_extra={"gain_db": a.gain_db, "start_s": a.start_s, "end_s": a.end_s},
+            "edit gain", a, lambda e, b: e.apply_gain(b, a.gain_db, start_s=a.start_s, end_s=a.end_s, fade_ms=a.fade_ms),
+            recipe_extra={"gain_db": a.gain_db, "start_s": a.start_s, "end_s": a.end_s, "fade_ms": a.fade_ms},
         )
     )
 
@@ -931,7 +1377,7 @@ def build_parser() -> JsonArgumentParser:
     p_ov.set_defaults(handler=_cmd_mix_overlay)
 
     # tone
-    p_tn = sub.add_parser("tone", help="Tone shaping: highpass, lowpass, parametric EQ, fingerprint, match-eq")
+    p_tn = sub.add_parser("tone", help="Tone shaping: highpass, lowpass, parametric/dynamic EQ, fingerprint, match-eq")
     tn_sub = p_tn.add_subparsers(dest="action", required=True)
 
     p_hp = tn_sub.add_parser("highpass", help="Apply Butterworth high-pass filter")
@@ -939,11 +1385,13 @@ def build_parser() -> JsonArgumentParser:
     p_hp.add_argument("--cutoff-hz", type=float, required=True)
     p_hp.add_argument("--order", type=int, default=4)
     p_hp.add_argument("--zero-phase", action="store_true")
+    p_hp.add_argument("--channels", choices=["both", "left", "right", "mid", "side"], default="both")
     _add_common_output_args(p_hp)
     p_hp.set_defaults(
         handler=lambda a: _run_single_input_transform(
-            "tone highpass", a, lambda e, b: e.highpass_filter(b, a.cutoff_hz, order=a.order, zero_phase=a.zero_phase),
-            recipe_extra={"cutoff_hz": a.cutoff_hz, "order": a.order, "zero_phase": a.zero_phase},
+            "tone highpass", a,
+            lambda e, b: e.highpass_filter(b, a.cutoff_hz, order=a.order, zero_phase=a.zero_phase, channels=a.channels),
+            recipe_extra={"cutoff_hz": a.cutoff_hz, "order": a.order, "zero_phase": a.zero_phase, "channels": a.channels},
         )
     )
 
@@ -952,11 +1400,13 @@ def build_parser() -> JsonArgumentParser:
     p_lp.add_argument("--cutoff-hz", type=float, required=True)
     p_lp.add_argument("--order", type=int, default=4)
     p_lp.add_argument("--zero-phase", action="store_true")
+    p_lp.add_argument("--channels", choices=["both", "left", "right", "mid", "side"], default="both")
     _add_common_output_args(p_lp)
     p_lp.set_defaults(
         handler=lambda a: _run_single_input_transform(
-            "tone lowpass", a, lambda e, b: e.lowpass_filter(b, a.cutoff_hz, order=a.order, zero_phase=a.zero_phase),
-            recipe_extra={"cutoff_hz": a.cutoff_hz, "order": a.order, "zero_phase": a.zero_phase},
+            "tone lowpass", a,
+            lambda e, b: e.lowpass_filter(b, a.cutoff_hz, order=a.order, zero_phase=a.zero_phase, channels=a.channels),
+            recipe_extra={"cutoff_hz": a.cutoff_hz, "order": a.order, "zero_phase": a.zero_phase, "channels": a.channels},
         )
     )
 
@@ -966,12 +1416,64 @@ def build_parser() -> JsonArgumentParser:
     p_eq.add_argument("--gain-db", type=float, required=True)
     p_eq.add_argument("--q", type=float, default=1.0)
     p_eq.add_argument("--filter-type", choices=["peaking", "lowshelf", "highshelf"], default="peaking")
+    p_eq.add_argument("--channels", choices=["both", "left", "right", "mid", "side"], default="both")
     _add_common_output_args(p_eq)
     p_eq.set_defaults(
         handler=lambda a: _run_single_input_transform(
             "tone eq", a,
-            lambda e, b: e.parametric_eq(b, frequency_hz=a.frequency_hz, gain_db=a.gain_db, q=a.q, filter_type=a.filter_type),
-            recipe_extra={"frequency_hz": a.frequency_hz, "gain_db": a.gain_db, "q": a.q, "filter_type": a.filter_type},
+            lambda e, b: e.parametric_eq(
+                b, frequency_hz=a.frequency_hz, gain_db=a.gain_db, q=a.q, filter_type=a.filter_type, channels=a.channels
+            ),
+            recipe_extra={
+                "frequency_hz": a.frequency_hz, "gain_db": a.gain_db, "q": a.q, "filter_type": a.filter_type, "channels": a.channels
+            },
+        )
+    )
+
+    p_deq = tn_sub.add_parser("dynamic-eq", help="Apply stereo-linked parametric dynamic EQ (cut or boost above threshold)")
+    p_deq.add_argument("--input", required=True)
+    p_deq.add_argument("--frequency-hz", type=float, required=True)
+    p_deq.add_argument("--q", type=float, default=None, help="Filter Q (default: 2.0 for peaking, 0.7071 monotonic for lowshelf/highshelf)")
+    p_deq.add_argument("--threshold-db", type=float, default=-24.0)
+    p_deq.add_argument("--ratio", type=float, default=3.0)
+    p_deq.add_argument("--range-db", type=float, default=-6.0, help="Max dynamic gain change in dB (negative=cut, positive=boost)")
+    p_deq.add_argument("--attack-ms", type=float, default=5.0)
+    p_deq.add_argument("--release-ms", type=float, default=60.0)
+    p_deq.add_argument("--filter-type", choices=["peaking", "lowshelf", "highshelf"], default="peaking")
+    p_deq.add_argument("--detect-low-hz", type=float, default=None)
+    p_deq.add_argument("--detect-high-hz", type=float, default=None)
+    p_deq.add_argument("--channels", choices=["both", "left", "right", "mid", "side"], default="both")
+    _add_common_output_args(p_deq)
+    p_deq.set_defaults(
+        handler=lambda a: _run_single_input_transform(
+            "tone dynamic-eq", a,
+            lambda e, b: e.dynamic_eq(
+                b,
+                frequency_hz=a.frequency_hz,
+                q=a.q,
+                threshold_db=a.threshold_db,
+                ratio=a.ratio,
+                range_db=a.range_db,
+                attack_ms=a.attack_ms,
+                release_ms=a.release_ms,
+                filter_type=a.filter_type,
+                detect_low_hz=a.detect_low_hz,
+                detect_high_hz=a.detect_high_hz,
+                channels=a.channels,
+            ),
+            recipe_extra={
+                "frequency_hz": a.frequency_hz,
+                "q": a.q,
+                "threshold_db": a.threshold_db,
+                "ratio": a.ratio,
+                "range_db": a.range_db,
+                "attack_ms": a.attack_ms,
+                "release_ms": a.release_ms,
+                "filter_type": a.filter_type,
+                "detect_low_hz": a.detect_low_hz,
+                "detect_high_hz": a.detect_high_hz,
+                "channels": a.channels,
+            },
         )
     )
 
@@ -994,7 +1496,7 @@ def build_parser() -> JsonArgumentParser:
     p_meq.set_defaults(handler=_cmd_tone_match_eq)
 
     # restore
-    p_re = sub.add_parser("restore", help="Audio restoration: spectral denoise and dynamic de-esser")
+    p_re = sub.add_parser("restore", help="Audio restoration: spectral denoise, dynamic de-esser, and click repair")
     re_sub = p_re.add_subparsers(dest="action", required=True)
 
     p_dn = re_sub.add_parser("denoise", help="Deterministic STFT spectral-gating denoise")
@@ -1005,6 +1507,7 @@ def build_parser() -> JsonArgumentParser:
     p_dn.add_argument("--prop-decrease", type=float, default=0.70)
     p_dn.add_argument("--threshold-sigma", type=float, default=1.5)
     p_dn.add_argument("--protect-above-hz", type=float, default=None, help="Protect upper-band air above this Hz")
+    p_dn.add_argument("--stereo-linked", action="store_true", help="Share a single stereo time-frequency gain mask to preserve ILD")
     _add_common_output_args(p_dn)
     p_dn.set_defaults(
         handler=lambda a: _run_single_input_transform(
@@ -1017,9 +1520,18 @@ def build_parser() -> JsonArgumentParser:
                 prop_decrease=a.prop_decrease,
                 threshold_sigma=a.threshold_sigma,
                 protect_above_hz=a.protect_above_hz,
+                stereo_linked=a.stereo_linked,
             ),
             extra_inputs=[Path(a.noise_clip)] if a.noise_clip else [],
-            recipe_extra={"prop_decrease": a.prop_decrease, "protect_above_hz": a.protect_above_hz},
+            recipe_extra={
+                "noise_clip": Path(a.noise_clip).resolve().as_posix() if a.noise_clip else None,
+                "noise_start_s": a.noise_start_s,
+                "noise_end_s": a.noise_end_s,
+                "prop_decrease": a.prop_decrease,
+                "threshold_sigma": a.threshold_sigma,
+                "protect_above_hz": a.protect_above_hz,
+                "stereo_linked": a.stereo_linked,
+            },
         )
     )
 
@@ -1030,17 +1542,44 @@ def build_parser() -> JsonArgumentParser:
     p_de.add_argument("--threshold-db", type=float, default=-24.0)
     p_de.add_argument("--ratio", type=float, default=4.0)
     p_de.add_argument("--max-reduction-db", type=float, default=6.0)
+    p_de.add_argument("--attack-ms", type=float, default=3.0)
+    p_de.add_argument("--release-ms", type=float, default=40.0)
     _add_common_output_args(p_de)
     p_de.set_defaults(
         handler=lambda a: _run_single_input_transform(
             "restore deess", a,
             lambda e, b: e.dynamic_deesser(
-                b, low_hz=a.low_hz, high_hz=a.high_hz, threshold_db=a.threshold_db,
-                ratio=a.ratio, max_reduction_db=a.max_reduction_db,
+                b,
+                low_hz=a.low_hz,
+                high_hz=a.high_hz,
+                threshold_db=a.threshold_db,
+                ratio=a.ratio,
+                max_reduction_db=a.max_reduction_db,
+                attack_ms=a.attack_ms,
+                release_ms=a.release_ms,
             ),
-            recipe_extra={"low_hz": a.low_hz, "high_hz": a.high_hz, "threshold_db": a.threshold_db},
+            recipe_extra={
+                "low_hz": a.low_hz,
+                "high_hz": a.high_hz,
+                "threshold_db": a.threshold_db,
+                "ratio": a.ratio,
+                "max_reduction_db": a.max_reduction_db,
+                "attack_ms": a.attack_ms,
+                "release_ms": a.release_ms,
+            },
         )
     )
+
+    p_dc = re_sub.add_parser("declick", help="Repair isolated clicks/discontinuities locally (bit-exact outside repaired spans)")
+    p_dc.add_argument("--input", required=True)
+    p_dc.add_argument("--regions", default=None, help="Optional JSON file from 'events clicks' or explicit regions list")
+    p_dc.add_argument("--threshold-sigma", type=float, default=6.0)
+    p_dc.add_argument("--max-click-ms", type=float, default=15.0)
+    p_dc.add_argument("--min-level-db", type=float, default=-50.0)
+    p_dc.add_argument("--pad-ms", type=float, default=0.5)
+    p_dc.add_argument("--diff-out", default=None, help="Optional WAV output containing strictly the removed signal residual")
+    _add_common_output_args(p_dc)
+    p_dc.set_defaults(handler=_cmd_restore_declick)
 
     # dynamics
     p_dy = sub.add_parser("dynamics", help="Stereo-linked loudness & dynamics control")
@@ -1062,16 +1601,29 @@ def build_parser() -> JsonArgumentParser:
         )
     )
 
-    p_mr = dy_sub.add_parser("match-rms", help="Match overall RMS in dBFS with true-peak guard")
+    p_mr = dy_sub.add_parser("match-rms", help="Match overall or active-region RMS in dBFS with true-peak guard")
     p_mr.add_argument("--input", required=True)
     p_mr.add_argument("--target-rms-dbfs", type=float, required=True)
     p_mr.add_argument("--peak-ceiling", type=float, default=-1.0)
+    p_mr.add_argument("--active-threshold-db", type=float, default=None, help="Measure RMS only on active windows above this dBFS")
+    p_mr.add_argument("--channel", choices=["all", "left", "right", "max"], default="all")
     _add_common_output_args(p_mr)
     p_mr.set_defaults(
         handler=lambda a: _run_single_input_transform(
             "dynamics match-rms", a,
-            lambda e, b: e.match_rms(b, target_rms_dbfs=a.target_rms_dbfs, max_true_peak_dbtp=a.peak_ceiling),
-            recipe_extra={"target_rms_dbfs": a.target_rms_dbfs, "peak_ceiling": a.peak_ceiling},
+            lambda e, b: e.match_rms(
+                b,
+                target_rms_dbfs=a.target_rms_dbfs,
+                max_true_peak_dbtp=a.peak_ceiling,
+                active_threshold_db=a.active_threshold_db,
+                channel=a.channel,
+            ),
+            recipe_extra={
+                "target_rms_dbfs": a.target_rms_dbfs,
+                "peak_ceiling": a.peak_ceiling,
+                "active_threshold_db": a.active_threshold_db,
+                "channel": a.channel,
+            },
         )
     )
 
@@ -1261,6 +1813,16 @@ def build_parser() -> JsonArgumentParser:
     p_eo.add_argument("--out", default=None)
     p_eo.add_argument("--overwrite", action="store_true")
     p_eo.set_defaults(handler=lambda a: _cmd_events(a, kind="onset"))
+
+    p_ec = ev_sub.add_parser("clicks", help="Detect isolated clicks/impulses/discontinuities as JSON or CSV")
+    p_ec.add_argument("--input", required=True)
+    p_ec.add_argument("--threshold-sigma", type=float, default=6.0)
+    p_ec.add_argument("--max-click-ms", type=float, default=15.0)
+    p_ec.add_argument("--min-level-db", type=float, default=-50.0)
+    p_ec.add_argument("--merge-gap-ms", type=float, default=5.0)
+    p_ec.add_argument("--out", default=None)
+    p_ec.add_argument("--overwrite", action="store_true")
+    p_ec.set_defaults(handler=lambda a: _cmd_events(a, kind="clicks"))
 
     # media
     p_md = sub.add_parser("media", help="Audio-video alignment, extraction, muxing, and still-image video export")
