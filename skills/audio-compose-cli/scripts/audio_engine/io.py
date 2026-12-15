@@ -20,8 +20,17 @@ NATIVE_WRITE_EXTS = {".wav", ".flac", ".ogg"}
 VALID_SUBTYPES = {"FLOAT", "DOUBLE", "PCM_24", "PCM_16", "PCM_32"}
 
 
+def expected_resampled_frames(src_frames: int, src_sr: int, target_sr: int) -> int:
+    """Canonical deterministic output frame count for resample_audio (exact parity with timeline validate)."""
+    if src_frames <= 0:
+        return 0
+    if int(src_sr) == int(target_sr):
+        return int(src_frames)
+    return max(1, int(round(int(src_frames) * float(target_sr) / float(src_sr))))
+
+
 def resample_audio(buf: AudioBuffer, target_sr: int, *, quality: str = "VHQ") -> AudioBuffer:
-    """Explicit high-quality resampling using libsoxr."""
+    """Explicit high-quality resampling using libsoxr with exact deterministic output frame count."""
     target_sr = int(target_sr)
     if target_sr <= 0:
         raise ValidationError(f"Invalid target sample rate: {target_sr}")
@@ -37,6 +46,16 @@ def resample_audio(buf: AudioBuffer, target_sr: int, *, quality: str = "VHQ") ->
     resampled = np.asarray(resampled, dtype=np.float32)
     if resampled.ndim == 1:
         resampled = resampled[:, np.newaxis]
+    target_len = expected_resampled_frames(buf.frames, buf.sample_rate, target_sr)
+    if resampled.shape[0] > target_len:
+        resampled = resampled[:target_len].copy()
+    elif resampled.shape[0] < target_len:
+        pad_n = target_len - resampled.shape[0]
+        if resampled.shape[0] == 0:
+            fill = np.mean(buf.samples.astype(np.float64), axis=0, keepdims=True).astype(np.float32)
+            resampled = np.repeat(fill, target_len, axis=0)
+        else:
+            resampled = np.pad(resampled, ((0, pad_n), (0, 0)), mode="edge")
     return AudioBuffer(
         samples=resampled,
         sample_rate=target_sr,

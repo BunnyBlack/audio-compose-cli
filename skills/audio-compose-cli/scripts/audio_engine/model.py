@@ -96,12 +96,12 @@ class AudioBuffer:
 
 
 def require_finite_num(name: str, value: Any) -> float:
-    """Validate that value is a finite real number (rejects bool, None, NaN, Inf)."""
-    if isinstance(value, bool) or value is None:
+    """Validate that value is a finite real number (rejects bool, np.bool_, None, NaN, Inf, huge ints)."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
         raise ValidationError(f"{name} must be a finite number, got {value!r}")
     try:
         val = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValidationError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(val):
         raise ValidationError(f"{name} must be finite, got {value!r}")
@@ -109,21 +109,24 @@ def require_finite_num(name: str, value: Any) -> float:
 
 
 def require_strict_int(name: str, value: Any) -> int:
-    """Validate that value is an exact integer (rejects bool, float, str)."""
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Validate that value is an exact integer (rejects bool, np.bool_, float, str)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise ValidationError(f"{name} must be an integer (not bool/float/str), got {value!r}")
     return int(value)
 
 
 def require_strict_bool(name: str, value: Any) -> bool:
     """Validate that value is a true boolean (rejects string 'false', ints, None)."""
-    if not isinstance(value, bool):
+    if not isinstance(value, (bool, np.bool_)):
         raise ValidationError(f"{name} must be a boolean (true/false), got {value!r}")
-    return value
+    return bool(value)
 
 
 def db_to_linear(db: float) -> float:
-    return float(10.0 ** (require_finite_num("db", db) / 20.0))
+    val = require_finite_num("db", db)
+    if abs(val) > 300.0:
+        raise ValidationError(f"dB value out of representable linear range [-300, 300]: {db!r}")
+    return float(10.0 ** (val / 20.0))
 
 
 def linear_to_db(value: float, floor_db: float | None = None) -> float | None:
@@ -136,9 +139,10 @@ def linear_to_db(value: float, floor_db: float | None = None) -> float | None:
 
 
 def sec_to_frames(seconds: float, sample_rate: int) -> int:
-    if not math.isfinite(seconds):
-        raise ValidationError(f"Timestamp/duration must be finite, got {seconds}")
-    return int(round(float(seconds) * float(sample_rate)))
+    val = require_finite_num("seconds", seconds)
+    if abs(val) > 1e9:
+        raise ValidationError(f"Timestamp/duration out of representable range [-1e9, 1e9] s: {seconds!r}")
+    return int(round(val * float(sample_rate)))
 
 
 def sha256_file(path: Path) -> str:

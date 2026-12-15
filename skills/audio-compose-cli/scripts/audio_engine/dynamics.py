@@ -30,6 +30,8 @@ def normalize_lufs(
     """Normalize integrated loudness via uniform linear gain with true-peak guard."""
     target_lufs = require_finite_num("target_lufs", target_lufs)
     max_true_peak_dbtp = require_finite_num("max_true_peak_dbtp", max_true_peak_dbtp)
+    if abs(target_lufs) > 300.0 or abs(max_true_peak_dbtp) > 300.0:
+        raise ValidationError("target_lufs and max_true_peak_dbtp must be in [-300.0, 300.0] dB")
     clamp_to_peak = require_strict_bool("clamp_to_peak", clamp_to_peak)
     cur_lufs, note = compute_integrated_lufs(buf.samples, buf.sample_rate)
     if cur_lufs is None:
@@ -87,11 +89,9 @@ def _measure_channel_rms(
         active_frac = float(np.mean(mask)) if mask.size else 0.0
         sel = x64[mask] if np.any(mask) else np.empty((0, x64.shape[1]), dtype=np.float64)
     elif active_threshold_db is not None:
-        if isinstance(active_threshold_db, bool) or not math.isfinite(float(active_threshold_db)):
-            raise ValidationError(f"active_threshold_db must be finite, got {active_threshold_db!r}")
+        thresh_lin = db_to_linear(active_threshold_db)
         win = max(int(round(0.05 * sample_rate)), 16)
         n_blocks = int(math.ceil(x64.shape[0] / win))
-        thresh_lin = 10.0 ** (float(active_threshold_db) / 20.0)
         mask = np.zeros(x64.shape[0], dtype=bool)
         for i in range(n_blocks):
             s0 = i * win
@@ -135,9 +135,15 @@ def match_rms(
     channel: str = "all",
 ) -> tuple[AudioBuffer, dict[str, Any]]:
     """Match overall or active-region RMS level in dBFS via uniform linear gain with true-peak guard."""
-    for pname, pval in (("target_rms_dbfs", target_rms_dbfs), ("max_true_peak_dbtp", max_true_peak_dbtp)):
-        if isinstance(pval, bool) or pval is None or not math.isfinite(float(pval)):
-            raise ValidationError(f"{pname} must be finite, got {pval!r}")
+    target_rms_dbfs = require_finite_num("target_rms_dbfs", target_rms_dbfs)
+    max_true_peak_dbtp = require_finite_num("max_true_peak_dbtp", max_true_peak_dbtp)
+    if abs(target_rms_dbfs) > 300.0 or abs(max_true_peak_dbtp) > 300.0:
+        raise ValidationError("target_rms_dbfs and max_true_peak_dbtp must be in [-300.0, 300.0] dB")
+    clamp_to_peak = require_strict_bool("clamp_to_peak", clamp_to_peak)
+    if active_threshold_db is not None:
+        active_threshold_db = require_finite_num("active_threshold_db", active_threshold_db)
+        if abs(active_threshold_db) > 300.0:
+            raise ValidationError(f"active_threshold_db must be in [-300.0, 300.0] dB, got {active_threshold_db}")
     x64 = buf.samples.astype(np.float64)
     cur_rms, active_frac, active_mask = _measure_channel_rms(
         x64,

@@ -2,7 +2,9 @@
 
 from .analysis import (
     analyze_buffer,
+    analyze_seam,
     analyze_stereo,
+    compute_band_stereo_metrics,
     compute_integrated_lufs,
     compute_loudness_timeline,
     compute_spectral_bands,
@@ -18,9 +20,13 @@ from .audit import evaluate_qa_gate, verify_disk_readback, write_audio_with_audi
 from .diagnostics import render_diagnostic_sheet
 from .dynamics import apply_sidechain_duck, compress_stereo_linked, limit_true_peak, match_rms, normalize_lufs
 from .editing import (
+    VALID_CROSSFADE_CURVES,
+    VALID_FADE_CURVES,
     apply_fade,
     apply_gain,
     concat_audio,
+    crossfade_overlap,
+    loop_audio_seamless,
     pad_audio,
     split_by_silence,
     split_by_times,
@@ -39,8 +45,11 @@ from .ffmpeg import (
 )
 from .filters import (
     SHELF_MAX_Q,
+    VALID_AUTOMATED_FILTER_PARAMS,
     VALID_CHANNEL_SELECTORS,
+    apply_automated_filter_array,
     apply_match_eq,
+    apply_sidechain_dynamic_eq_array,
     dynamic_deesser,
     dynamic_eq,
     extract_spectral_fingerprint,
@@ -49,9 +58,10 @@ from .filters import (
     parametric_eq,
     parse_click_regions,
     repair_clicks,
+    sidechain_dynamic_eq,
     spectral_denoise,
 )
-from .io import load_audio, load_audio_range, map_channels, probe_audio_header, resample_audio, save_audio
+from .io import expected_resampled_frames, load_audio, load_audio_range, map_channels, probe_audio_header, resample_audio, save_audio
 from .streaming import analyze_frames_streaming, inspect_audio_streaming
 from .model import (
     AudioBuffer,
@@ -81,10 +91,13 @@ __all__ = [
     "inspect_audio_streaming",
     "analyze_frames_streaming",
     "save_audio",
+    "expected_resampled_frames",
     "resample_audio",
     "map_channels",
     "analyze_buffer",
+    "analyze_seam",
     "analyze_stereo",
+    "compute_band_stereo_metrics",
     "compute_integrated_lufs",
     "compute_loudness_timeline",
     "compute_true_peak_dbtp",
@@ -95,6 +108,8 @@ __all__ = [
     "detect_active_segments",
     "detect_clicks",
     "detect_onsets",
+    "VALID_FADE_CURVES",
+    "VALID_CROSSFADE_CURVES",
     "trim_audio",
     "trim_silence",
     "split_by_times",
@@ -102,13 +117,19 @@ __all__ = [
     "apply_fade",
     "pad_audio",
     "apply_gain",
+    "crossfade_overlap",
     "concat_audio",
+    "loop_audio_seamless",
     "SHELF_MAX_Q",
     "VALID_CHANNEL_SELECTORS",
+    "VALID_AUTOMATED_FILTER_PARAMS",
     "highpass_filter",
     "lowpass_filter",
     "parametric_eq",
     "dynamic_eq",
+    "sidechain_dynamic_eq",
+    "apply_sidechain_dynamic_eq_array",
+    "apply_automated_filter_array",
     "extract_spectral_fingerprint",
     "apply_match_eq",
     "spectral_denoise",

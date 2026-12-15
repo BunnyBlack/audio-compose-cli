@@ -16,6 +16,7 @@ from .model import (
     linear_to_db,
     require_finite_num,
     require_strict_int,
+    sec_to_frames,
 )
 
 SPECTRAL_BANDS: tuple[tuple[str, float, float], ...] = (
@@ -374,17 +375,111 @@ def estimate_itd_gcc_phat(
     }
 
 
+def compute_band_stereo_metrics(
+    left: np.ndarray,
+    right: np.ndarray,
+    sample_rate: int,
+) -> tuple[dict[str, float | None], dict[str, float | None]]:
+    """Compute per-band L/R zero-lag correlation and mono-folddown loss (dB) via full-coverage Welch CSD/PSD."""
+    empty_corr: dict[str, float | None] = {name: None for name, _, _ in SPECTRAL_BANDS}
+    empty_loss: dict[str, float | None] = {name: None for name, _, _ in SPECTRAL_BANDS}
+    if left.size < 64 or right.size != left.size:
+        return empty_corr, empty_loss
+    l64 = np.asarray(left, dtype=np.float64)
+    r64 = np.asarray(right, dtype=np.float64)
+    if not (np.all(np.isfinite(l64)) and np.all(np.isfinite(r64))):
+        return empty_corr, empty_loss
+    if float(np.max(np.abs(l64))) <= 1e-12 and float(np.max(np.abs(r64))) <= 1e-12:
+        return empty_corr, empty_loss
+    n = l64.size
+    nperseg = min(4096, n)
+    hop = max(nperseg // 2, 1)
+    # Build 50% overlapping window starts and always append the exact trailing window [n - nperseg, n)
+    starts = list(range(0, n - nperseg + 1, hop))
+    last_s = n - nperseg
+    if not starts or starts[-1] != last_s:
+        starts.append(last_s)
+    win = np.hanning(nperseg).astype(np.float64)
+    win_norm = float(np.sum(win * win))
+    freqs = np.fft.rfftfreq(nperseg, d=1.0 / float(sample_rate))
+    p_ll = np.zeros(freqs.size, dtype=np.float64)
+    p_rr = np.zeros(freqs.size, dtype=np.float64)
+    s_lr_re = np.zeros(freqs.size, dtype=np.float64)
+    for s0 in starts:
+        sl = l64[s0 : s0 + nperseg]
+        sr_seg = r64[s0 : s0 + nperseg]
+        sl_w = (sl - np.mean(sl)) * win
+        sr_w = (sr_seg - np.mean(sr_seg)) * win
+        fl = np.fft.rfft(sl_w)
+        fr = np.fft.rfft(sr_w)
+        p_ll += np.real(fl * np.conj(fl))
+        p_rr += np.real(fr * np.conj(fr))
+        s_lr_re += np.real(fl * np.conj(fr))
+    scale = 1.0 / max(len(starts) * win_norm * float(sample_rate), EPS)
+    p_ll *= scale
+    p_rr *= scale
+    s_lr_re *= scale
+    # Double interior one-sided bins (Parseval equivalence with Welch one-sided scaling)
+    if freqs.size > 2:
+        p_ll[1:-1] *= 2.0
+        p_rr[1:-1] *= 2.0
+        s_lr_re[1:-1] *= 2.0
+
+    df = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 1.0
+    nyq = sample_rate * 0.5
+    total_stereo_pow = 0.5 * (float(np.sum(p_ll)) + float(np.sum(p_rr))) * df
+    # Relative band power gate (-60 dB below full-band power) prevents Hann sidelobe leakage from forging false band readings
+    band_power_floor = max(1e-18, total_stereo_pow * 1e-6)
+
+    band_corr: dict[str, float | None] = {}
+    band_loss: dict[str, float | None] = {}
+    for name, f0, f1 in SPECTRAL_BANDS:
+        if f0 >= nyq:
+            band_corr[name] = None
+            band_loss[name] = None
+            continue
+        mask = (freqs >= f0) & (freqs < min(f1, nyq))
+        if not np.any(mask):
+            band_corr[name] = None
+            band_loss[name] = None
+            continue
+        var_l = max(float(np.sum(p_ll[mask])) * df, 0.0)
+        var_r = max(float(np.sum(p_rr[mask])) * df, 0.0)
+        cov_lr = float(np.sum(s_lr_re[mask])) * df
+        p_stereo = 0.5 * (var_l + var_r)
+        if p_stereo < band_power_floor:
+            band_corr[name] = None
+            band_loss[name] = None
+            continue
+        # Mono power E[(0.5*(L+R))^2] = 0.25*(var_l + var_r + 2*cov_lr)
+        p_mono = max(0.25 * (var_l + var_r + 2.0 * cov_lr), 0.0)
+        ratio = max(p_mono / p_stereo, 1e-6)
+        loss_db = max(0.0, -10.0 * math.log10(ratio))
+        band_loss[name] = round(min(loss_db, 60.0), 4)
+        ch_floor = max(1e-18, p_stereo * 1e-4)
+        if var_l >= ch_floor and var_r >= ch_floor:
+            r_val = max(-1.0, min(1.0, cov_lr / math.sqrt(var_l * var_r)))
+            band_corr[name] = round(r_val, 4)
+        else:
+            band_corr[name] = None
+    return band_corr, band_loss
+
+
 def analyze_stereo(
     buf: AudioBuffer,
     *,
     window_ms: float = 250.0,
     silence_db: float = -54.0,
 ) -> dict[str, Any] | None:
-    """Compute ILD (positive = left louder), correlation, ITD, and windowed ILD timeline."""
+    """Compute ILD (positive = left louder), correlation, ITD, per-band correlation, and mono-folddown diagnostics."""
     if buf.channels != 2 or buf.frames == 0:
         return None
     l64 = buf.samples[:, 0].astype(np.float64)
     r64 = buf.samples[:, 1].astype(np.float64)
+    has_nonfinite = not (np.all(np.isfinite(l64)) and np.all(np.isfinite(r64)))
+    if has_nonfinite:
+        l64 = np.where(np.isfinite(l64), l64, 0.0)
+        r64 = np.where(np.isfinite(r64), r64, 0.0)
     rms_l = float(np.sqrt(np.mean(l64 * l64)))
     rms_r = float(np.sqrt(np.mean(r64 * r64)))
 
@@ -397,17 +492,31 @@ def analyze_stereo(
     denom = math.sqrt(float(np.sum(l_centered ** 2) * np.sum(r_centered ** 2)))
     corr = float(np.sum(l_centered * r_centered) / denom) if denom > EPS else None
 
+    p_stereo_all = 0.5 * (float(np.mean(l64 * l64)) + float(np.mean(r64 * r64)))
+    mono_folddown_loss_db: float | None = None
+    if not has_nonfinite and p_stereo_all > 1e-18:
+        mono_all = 0.5 * (l64 + r64)
+        p_mono_all = float(np.mean(mono_all * mono_all))
+        mono_folddown_loss_db = round(min(max(0.0, -10.0 * math.log10(max(p_mono_all / p_stereo_all, 1e-6))), 60.0), 4)
+
     win_frames = max(int(round(window_ms * buf.sample_rate / 1000.0)), 16)
+    min_local_win = min(buf.frames, max(16, win_frames // 4))
     n_wins = max(1, int(math.ceil(buf.frames / win_frames)))
     thresh_lin = 10.0 ** (silence_db / 20.0)
     win_ilds: list[float] = []
     left_dom = 0
     right_dom = 0
+    local_max_loss: float | None = None
+    local_max_loss_at_s: float | None = None
+    local_min_corr: float | None = None
+    local_min_corr_at_s: float | None = None
     for i in range(n_wins):
         s0 = i * win_frames
         s1 = min(buf.frames, s0 + win_frames)
-        wl = float(np.sqrt(np.mean(l64[s0:s1] ** 2)))
-        wr = float(np.sqrt(np.mean(r64[s0:s1] ** 2)))
+        lw = l64[s0:s1]
+        rw = r64[s0:s1]
+        wl = float(np.sqrt(np.mean(lw ** 2)))
+        wr = float(np.sqrt(np.mean(rw ** 2)))
         if wl < thresh_lin and wr < thresh_lin:
             continue
         w_ild = 20.0 * math.log10(max(wl, 1e-12) / max(wr, 1e-12))
@@ -416,13 +525,44 @@ def analyze_stereo(
             left_dom += 1
         elif w_ild <= -3.0:
             right_dom += 1
+        # Require a statistically meaningful window length for local folddown/correlation extremes
+        if not has_nonfinite and (s1 - s0) >= min_local_win:
+            p_st_w = 0.5 * (wl * wl + wr * wr)
+            if p_st_w > 1e-18:
+                mw = 0.5 * (lw + rw)
+                p_m_w = float(np.mean(mw * mw))
+                w_loss = min(max(0.0, -10.0 * math.log10(max(p_m_w / p_st_w, 1e-6))), 60.0)
+                if local_max_loss is None or w_loss > local_max_loss:
+                    local_max_loss = w_loss
+                    local_max_loss_at_s = s0 / float(buf.sample_rate)
+            if wl >= thresh_lin and wr >= thresh_lin:
+                lc = lw - np.mean(lw)
+                rc = rw - np.mean(rw)
+                wd = math.sqrt(float(np.sum(lc * lc) * np.sum(rc * rc)))
+                if wd > EPS:
+                    wc = max(-1.0, min(1.0, float(np.sum(lc * rc) / wd)))
+                    if local_min_corr is None or wc < local_min_corr:
+                        local_min_corr = wc
+                        local_min_corr_at_s = s0 / float(buf.sample_rate)
 
     itd_info = estimate_itd_gcc_phat(l64, r64, buf.sample_rate)
+    if has_nonfinite:
+        band_corr = {name: None for name, _, _ in SPECTRAL_BANDS}
+        band_loss = {name: None for name, _, _ in SPECTRAL_BANDS}
+    else:
+        band_corr, band_loss = compute_band_stereo_metrics(l64, r64, buf.sample_rate)
 
     return {
         "ild_db": round(ild_db, 4) if ild_db is not None else None,
         "ild_convention": "positive_left_louder",
         "correlation": round(corr, 4) if corr is not None else None,
+        "band_correlation": band_corr,
+        "mono_folddown_loss_db": mono_folddown_loss_db,
+        "band_mono_folddown_loss_db": band_loss,
+        "local_mono_folddown_max_loss_db": round(local_max_loss, 4) if local_max_loss is not None else None,
+        "local_mono_folddown_max_loss_at_s": round(local_max_loss_at_s, 4) if local_max_loss_at_s is not None else None,
+        "local_min_correlation": round(local_min_corr, 4) if local_min_corr is not None else None,
+        "local_min_correlation_at_s": round(local_min_corr_at_s, 4) if local_min_corr_at_s is not None else None,
         "window_ms": window_ms,
         "active_windows": len(win_ilds),
         "windowed_ild_median_db": round(float(np.median(win_ilds)), 4) if win_ilds else None,
@@ -432,6 +572,163 @@ def analyze_stereo(
         "right_dominant_windows": right_dom,
         "itd_convention": "positive_right_delayed_source_left",
         **itd_info,
+    }
+
+
+def analyze_seam(
+    buf_a: AudioBuffer,
+    buf_b: AudioBuffer,
+    *,
+    overlap_s: float = 0.05,
+    probe_s: float = 0.05,
+) -> dict[str, Any]:
+    """Diagnose butt-join discontinuity, level step, overlap phase correlation, and crossfade midpoint behavior."""
+    overlap_s = require_finite_num("overlap_s", overlap_s)
+    probe_s = require_finite_num("probe_s", probe_s)
+    if overlap_s < 0.0:
+        raise ValidationError(f"overlap_s must be >= 0, got {overlap_s}")
+    if probe_s <= 0.0:
+        raise ValidationError(f"probe_s must be > 0, got {probe_s}")
+    if buf_a.sample_rate != buf_b.sample_rate:
+        raise ValidationError(f"Sample rate mismatch for seam analysis: {buf_a.sample_rate} != {buf_b.sample_rate}")
+    if buf_a.channels != buf_b.channels:
+        raise ValidationError(f"Channel mismatch for seam analysis: {buf_a.channels} != {buf_b.channels}")
+    if buf_a.frames < 2 or buf_b.frames < 2:
+        raise ValidationError("Seam analysis requires both buffers to have at least 2 frames")
+
+    sr = buf_a.sample_rate
+    ch = buf_a.channels
+    a64 = buf_a.samples.astype(np.float64)
+    b64 = buf_b.samples.astype(np.float64)
+    if not (np.all(np.isfinite(a64)) and np.all(np.isfinite(b64))):
+        raise ValidationError("Seam analysis inputs must contain only finite samples")
+
+    # Direct butt-join discontinuity
+    sample_jump = float(np.max(np.abs(b64[0] - a64[-1])))
+    expected_step = 0.5 * ((a64[-1] - a64[-2]) + (b64[1] - b64[0]))
+    slope_disc = float(np.max(np.abs((b64[0] - a64[-1]) - expected_step)))
+
+    # Edge RMS / floor step across probe window
+    probe_f = max(1, min(sec_to_frames(probe_s, sr), buf_a.frames, buf_b.frames))
+    tail_probe = a64[-probe_f:]
+    head_probe = b64[:probe_f]
+    tail_rms = float(np.sqrt(np.mean(tail_probe * tail_probe)))
+    head_rms = float(np.sqrt(np.mean(head_probe * head_probe)))
+    tail_rms_db = linear_to_db(tail_rms)
+    head_rms_db = linear_to_db(head_rms)
+    rms_step_db = (head_rms_db - tail_rms_db) if (head_rms_db is not None and tail_rms_db is not None) else None
+
+    per_ch_step: list[float | None] = []
+    for c in range(ch):
+        t_db = linear_to_db(float(np.sqrt(np.mean(tail_probe[:, c] ** 2))))
+        h_db = linear_to_db(float(np.sqrt(np.mean(head_probe[:, c] ** 2))))
+        per_ch_step.append(round(h_db - t_db, 4) if (h_db is not None and t_db is not None) else None)
+
+    # Overlap correlation & simulated midpoint RMS change for linear / equal_power / adaptive
+    ov = min(sec_to_frames(overlap_s, sr), buf_a.frames, buf_b.frames)
+    overlap_corr: float | None = None
+    per_ch_corr: list[float | None] = []
+    anti_phase_risk = False
+    curve_mid_delta_db: dict[str, float | None] = {"linear": None, "equal_power": None, "adaptive": None}
+
+    if ov >= 2:
+        t_ov = a64[-ov:]
+        h_ov = b64[:ov]
+        t_c = t_ov - np.mean(t_ov, axis=0, keepdims=True)
+        h_c = h_ov - np.mean(h_ov, axis=0, keepdims=True)
+        denom = math.sqrt(float(np.sum(t_c * t_c) * np.sum(h_c * h_c)))
+        if denom > EPS:
+            overlap_corr = max(-1.0, min(1.0, float(np.sum(t_c * h_c) / denom)))
+        else:
+            den_u = math.sqrt(float(np.sum(t_ov * t_ov) * np.sum(h_ov * h_ov)))
+            if den_u > EPS:
+                overlap_corr = max(-1.0, min(1.0, float(np.sum(t_ov * h_ov) / den_u)))
+        per_ch_raw: list[float | None] = []
+        for c in range(ch):
+            d_c = math.sqrt(float(np.sum(t_c[:, c] ** 2) * np.sum(h_c[:, c] ** 2)))
+            if d_c > EPS:
+                rc_val = max(-1.0, min(1.0, float(np.sum(t_c[:, c] * h_c[:, c]) / d_c)))
+                per_ch_raw.append(rc_val)
+                per_ch_corr.append(round(rc_val, 4))
+            else:
+                du_c = math.sqrt(float(np.sum(t_ov[:, c] ** 2) * np.sum(h_ov[:, c] ** 2)))
+                if du_c > EPS:
+                    rc_val = max(-1.0, min(1.0, float(np.sum(t_ov[:, c] * h_ov[:, c]) / du_c)))
+                    per_ch_raw.append(rc_val)
+                    per_ch_corr.append(round(rc_val, 4))
+                else:
+                    per_ch_raw.append(None)
+                    per_ch_corr.append(None)
+        anti_phase_risk = bool(
+            (overlap_corr is not None and overlap_corr < -0.25)
+            or any(c is not None and c < -0.25 for c in per_ch_raw)
+        )
+
+        # Simulate central third of crossfade vs mean edge power
+        mid_a = ov // 3
+        mid_b = max(mid_a + 1, (2 * ov) // 3)
+        ref_pow = 0.5 * (float(np.mean(t_ov[mid_a:mid_b] ** 2)) + float(np.mean(h_ov[mid_a:mid_b] ** 2)))
+        if ref_pow > 1e-18:
+            t_grid = np.linspace(0.0, 1.0, ov, dtype=np.float64)
+            # Linear
+            w_lin_in = t_grid[:, np.newaxis]
+            b_lin = t_ov * (1.0 - w_lin_in) + h_ov * w_lin_in
+            p_lin = float(np.mean(b_lin[mid_a:mid_b] ** 2))
+            curve_mid_delta_db["linear"] = round(10.0 * math.log10(max(p_lin / ref_pow, 1e-6)), 4)
+            # Equal power
+            w_ep_in = np.sin(t_grid * (math.pi * 0.5))[:, np.newaxis]
+            w_ep_out = np.cos(t_grid * (math.pi * 0.5))[:, np.newaxis]
+            b_ep = t_ov * w_ep_out + h_ov * w_ep_in
+            p_ep = float(np.mean(b_ep[mid_a:mid_b] ** 2))
+            curve_mid_delta_db["equal_power"] = round(10.0 * math.log10(max(p_ep / ref_pow, 1e-6)), 4)
+            # Adaptive
+            r_eff = max(0.0, min(1.0, overlap_corr)) if overlap_corr is not None else 0.0
+            s_c = 0.5 * (1.0 - np.cos(math.pi * t_grid))
+            u_o = 1.0 - s_c
+            u_i = s_c
+            den_a = np.sqrt(np.maximum(u_o * u_o + u_i * u_i + 2.0 * r_eff * u_o * u_i, EPS))
+            b_ad = t_ov * (u_o / den_a)[:, np.newaxis] + h_ov * (u_i / den_a)[:, np.newaxis]
+            p_ad = float(np.mean(b_ad[mid_a:mid_b] ** 2))
+            curve_mid_delta_db["adaptive"] = round(10.0 * math.log10(max(p_ad / ref_pow, 1e-6)), 4)
+
+    warnings: list[str] = []
+    if sample_jump >= 0.05:
+        warnings.append(f"Large butt-join amplitude jump ({sample_jump:.4f}); use a crossfade to avoid audible click.")
+    if rms_step_db is not None and abs(rms_step_db) >= 3.0:
+        warnings.append(f"Noticeable level step across seam ({rms_step_db:+.2f} dB); match levels or extend crossfade.")
+    if anti_phase_risk:
+        warnings.append(
+            f"Negative overlap correlation detected (overall={overlap_corr}, per_channel={per_ch_corr}); "
+            "crossfade may exhibit phase cancellation."
+        )
+
+    if overlap_corr is None:
+        rec_curve = "adaptive"
+    elif overlap_corr >= 0.70:
+        rec_curve = "linear"
+    elif overlap_corr <= 0.20:
+        rec_curve = "equal_power"
+    else:
+        rec_curve = "adaptive"
+
+    return {
+        "sample_rate": sr,
+        "channels": ch,
+        "probe_frames": probe_f,
+        "overlap_frames": ov,
+        "end_sample_jump": round(sample_jump, 6),
+        "end_sample_jump_dbfs": round(linear_to_db(sample_jump), 4) if sample_jump > 0.0 else None,
+        "slope_discontinuity": round(slope_disc, 6),
+        "tail_rms_dbfs": round(tail_rms_db, 4) if tail_rms_db is not None else None,
+        "head_rms_dbfs": round(head_rms_db, 4) if head_rms_db is not None else None,
+        "rms_step_db": round(rms_step_db, 4) if rms_step_db is not None else None,
+        "rms_step_per_channel_db": per_ch_step,
+        "overlap_correlation": round(overlap_corr, 4) if overlap_corr is not None else None,
+        "overlap_correlation_per_channel": per_ch_corr,
+        "anti_phase_risk": anti_phase_risk,
+        "simulated_midpoint_delta_db": curve_mid_delta_db,
+        "recommended_curve": rec_curve,
+        "warnings": warnings,
     }
 
 

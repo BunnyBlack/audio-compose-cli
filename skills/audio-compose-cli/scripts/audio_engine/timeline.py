@@ -11,12 +11,15 @@ import numpy as np
 
 from .analysis import analyze_buffer
 from .dynamics import apply_sidechain_duck, compress_stereo_linked, limit_true_peak, match_rms, normalize_lufs
-from .editing import apply_fade, apply_gain
+from .editing import VALID_CROSSFADE_CURVES, VALID_FADE_CURVES, apply_fade, apply_gain, loop_audio_seamless
 from .ffmpeg import rubberband_transform
 from .filters import (
     SHELF_MAX_Q,
+    VALID_AUTOMATED_FILTER_PARAMS,
     VALID_CHANNEL_SELECTORS,
+    apply_automated_filter_array,
     apply_match_eq,
+    apply_sidechain_dynamic_eq_array,
     dynamic_deesser,
     dynamic_eq,
     extract_spectral_fingerprint,
@@ -26,8 +29,9 @@ from .filters import (
     parse_click_regions,
     repair_clicks,
     spectral_denoise,
+    validate_spectral_fingerprint,
 )
-from .io import load_audio
+from .io import expected_resampled_frames, load_audio
 from .model import (
     AudioBuffer,
     SCHEMA_VERSION,
@@ -43,8 +47,45 @@ from .spatial import apply_balance, apply_ild, apply_itd, apply_pan, apply_stere
 
 ALLOWED_TOP_KEYS = {"schema_version", "project", "sources", "tracks", "master", "qa", "chapters", "external_files"}
 ALLOWED_PROJECT_KEYS = {"sample_rate", "channels", "allow_resample", "mono_to_stereo"}
-ALLOWED_TRACK_KEYS = {"id", "gain_db", "mute", "pan", "clips", "effects", "automation", "ducking"}
+ALLOWED_TRACK_KEYS = {"id", "gain_db", "mute", "pan", "clips", "effects", "automation", "ducking", "sidechain_dynamic_eq"}
 ALLOWED_DUCKING_KEYS = {"source_track", "threshold_db", "reduction_db", "ratio", "attack_ms", "release_ms"}
+ALLOWED_SC_DYN_EQ_KEYS = {
+    "source_track",
+    "frequency_hz",
+    "q",
+    "threshold_db",
+    "ratio",
+    "range_db",
+    "attack_ms",
+    "release_ms",
+    "filter_type",
+    "detect_low_hz",
+    "detect_high_hz",
+    "channels",
+}
+VALID_AUTOMATION_CURVES = ("linear", "cosine", "s_curve")
+VALID_AUTOMATION_PARAMS = (
+    "gain_db",
+    "left_gain_db",
+    "right_gain_db",
+    "ild_db",
+    "pan",
+    "highshelf_gain_db",
+    "lowshelf_gain_db",
+    "lowpass_hz",
+    "highpass_hz",
+)
+ALLOWED_AUTOMATION_LANE_KEYS: dict[str, set[str]] = {
+    "gain_db": {"param", "points", "curve"},
+    "left_gain_db": {"param", "points", "curve"},
+    "right_gain_db": {"param", "points", "curve"},
+    "ild_db": {"param", "points", "curve", "preserve_energy"},
+    "pan": {"param", "points", "curve", "law"},
+    "highshelf_gain_db": {"param", "points", "curve", "frequency_hz", "q", "channels"},
+    "lowshelf_gain_db": {"param", "points", "curve", "frequency_hz", "q", "channels"},
+    "lowpass_hz": {"param", "points", "curve", "order", "channels"},
+    "highpass_hz": {"param", "points", "curve", "order", "channels"},
+}
 ALLOWED_CLIP_KEYS = {
     "source",
     "at_s",
@@ -55,6 +96,8 @@ ALLOWED_CLIP_KEYS = {
     "fade_curve",
     "gain_db",
     "loop_to_s",
+    "loop_crossfade_s",
+    "loop_curve",
     "effects",
 }
 ALLOWED_MASTER_KEYS = {"effects", "format", "subtype", "bitrate", "dither", "seed"}
@@ -175,52 +218,77 @@ def apply_single_effect(
     _check_unknown_keys(effect, ALLOWED_EFFECT_KEYS[etype], f"effect[{etype}]")
     params = {k: v for k, v in effect.items() if k != "type"}
 
+    def _req_f(key: str, default: float | None = None) -> float:
+        if key not in params:
+            if default is not None:
+                return float(default)
+            raise ValidationError(f"effect[{etype}] missing required numeric parameter {key!r}")
+        return require_finite_num(f"effect[{etype}].{key}", params[key])
+
+    def _opt_f(key: str) -> float | None:
+        val = params.get(key)
+        if val is None:
+            return None
+        return require_finite_num(f"effect[{etype}].{key}", val)
+
+    def _req_int(key: str, default: int | None = None) -> int:
+        if key not in params:
+            if default is not None:
+                return int(default)
+            raise ValidationError(f"effect[{etype}] missing required integer parameter {key!r}")
+        return require_strict_int(f"effect[{etype}].{key}", params[key])
+
+    def _req_bool(key: str, default: bool) -> bool:
+        if key not in params:
+            return bool(default)
+        return require_strict_bool(f"effect[{etype}].{key}", params[key])
+
     if etype == "gain":
         return apply_gain(
             buf,
-            float(params["gain_db"]),
-            start_s=params.get("start_s"),
-            end_s=params.get("end_s"),
-            fade_ms=float(params.get("fade_ms", 0.0)),
+            _req_f("gain_db"),
+            start_s=_opt_f("start_s"),
+            end_s=_opt_f("end_s"),
+            fade_ms=_req_f("fade_ms", 0.0),
         )
     if etype == "highpass":
         return highpass_filter(
             buf,
-            float(params["cutoff_hz"]),
-            order=int(params.get("order", 4)),
-            zero_phase=bool(params.get("zero_phase", False)),
+            _req_f("cutoff_hz"),
+            order=_req_int("order", 4),
+            zero_phase=_req_bool("zero_phase", False),
             channels=str(params.get("channels", "both")),
         )
     if etype == "lowpass":
         return lowpass_filter(
             buf,
-            float(params["cutoff_hz"]),
-            order=int(params.get("order", 4)),
-            zero_phase=bool(params.get("zero_phase", False)),
+            _req_f("cutoff_hz"),
+            order=_req_int("order", 4),
+            zero_phase=_req_bool("zero_phase", False),
             channels=str(params.get("channels", "both")),
         )
     if etype == "eq":
         return parametric_eq(
             buf,
-            frequency_hz=float(params["frequency_hz"]),
-            gain_db=float(params["gain_db"]),
-            q=float(params.get("q", 1.0)),
+            frequency_hz=_req_f("frequency_hz"),
+            gain_db=_req_f("gain_db"),
+            q=_req_f("q", 1.0),
             filter_type=str(params.get("filter_type", "peaking")),
             channels=str(params.get("channels", "both")),
         )
     if etype == "dynamic_eq":
         return dynamic_eq(
             buf,
-            frequency_hz=float(params["frequency_hz"]),
-            q=float(params["q"]) if params.get("q") is not None else None,
-            threshold_db=float(params.get("threshold_db", -24.0)),
-            ratio=float(params.get("ratio", 3.0)),
-            range_db=float(params.get("range_db", -6.0)),
-            attack_ms=float(params.get("attack_ms", 5.0)),
-            release_ms=float(params.get("release_ms", 60.0)),
+            frequency_hz=_req_f("frequency_hz"),
+            q=_opt_f("q"),
+            threshold_db=_req_f("threshold_db", -24.0),
+            ratio=_req_f("ratio", 3.0),
+            range_db=_req_f("range_db", -6.0),
+            attack_ms=_req_f("attack_ms", 5.0),
+            release_ms=_req_f("release_ms", 60.0),
             filter_type=str(params.get("filter_type", "peaking")),
-            detect_low_hz=float(params["detect_low_hz"]) if params.get("detect_low_hz") is not None else None,
-            detect_high_hz=float(params["detect_high_hz"]) if params.get("detect_high_hz") is not None else None,
+            detect_low_hz=_opt_f("detect_low_hz"),
+            detect_high_hz=_opt_f("detect_high_hz"),
             channels=str(params.get("channels", "both")),
         )
     if etype == "match_eq":
@@ -242,11 +310,11 @@ def apply_single_effect(
         return apply_match_eq(
             buf,
             ref_fp,
-            strength=float(params.get("strength", 0.75)),
-            max_gain_db=float(params.get("max_gain_db", 6.0)),
-            min_freq_hz=float(params.get("min_freq_hz", 60.0)),
-            max_freq_hz=float(params.get("max_freq_hz", 16000.0)),
-            fir_taps=int(params.get("fir_taps", 1025)),
+            strength=_req_f("strength", 0.75),
+            max_gain_db=_req_f("max_gain_db", 6.0),
+            min_freq_hz=_req_f("min_freq_hz", 60.0),
+            max_freq_hz=_req_f("max_freq_hz", 16000.0),
+            fir_taps=_req_int("fir_taps", 1025),
         )
     if etype == "denoise":
         nbuf = None
@@ -258,24 +326,24 @@ def apply_single_effect(
         return spectral_denoise(
             buf,
             noise_buf=nbuf,
-            noise_start_s=params.get("noise_start_s"),
-            noise_end_s=params.get("noise_end_s"),
-            prop_decrease=float(params.get("prop_decrease", 0.70)),
-            threshold_sigma=float(params.get("threshold_sigma", 1.5)),
-            protect_above_hz=params.get("protect_above_hz"),
-            stereo_linked=bool(params.get("stereo_linked", False)),
-            n_fft=int(params.get("n_fft", 2048)),
+            noise_start_s=_opt_f("noise_start_s"),
+            noise_end_s=_opt_f("noise_end_s"),
+            prop_decrease=_req_f("prop_decrease", 0.70),
+            threshold_sigma=_req_f("threshold_sigma", 1.5),
+            protect_above_hz=_opt_f("protect_above_hz"),
+            stereo_linked=_req_bool("stereo_linked", False),
+            n_fft=_req_int("n_fft", 2048),
         )
     if etype == "deess":
         return dynamic_deesser(
             buf,
-            low_hz=float(params.get("low_hz", 4500.0)),
-            high_hz=float(params.get("high_hz", 9500.0)),
-            threshold_db=float(params.get("threshold_db", -24.0)),
-            ratio=float(params.get("ratio", 4.0)),
-            max_reduction_db=float(params.get("max_reduction_db", 6.0)),
-            attack_ms=float(params.get("attack_ms", 3.0)),
-            release_ms=float(params.get("release_ms", 40.0)),
+            low_hz=_req_f("low_hz", 4500.0),
+            high_hz=_req_f("high_hz", 9500.0),
+            threshold_db=_req_f("threshold_db", -24.0),
+            ratio=_req_f("ratio", 4.0),
+            max_reduction_db=_req_f("max_reduction_db", 6.0),
+            attack_ms=_req_f("attack_ms", 3.0),
+            release_ms=_req_f("release_ms", 40.0),
         )
     if etype == "declick":
         raw_regions = params.get("regions")
@@ -287,74 +355,76 @@ def apply_single_effect(
         return repair_clicks(
             buf,
             regions=parsed_regions,
-            threshold_sigma=float(params.get("threshold_sigma", 6.0)),
-            max_click_ms=float(params.get("max_click_ms", 15.0)),
-            min_level_db=float(params.get("min_level_db", -50.0)),
-            pad_ms=float(params.get("pad_ms", 0.5)),
+            threshold_sigma=_req_f("threshold_sigma", 6.0),
+            max_click_ms=_req_f("max_click_ms", 15.0),
+            min_level_db=_req_f("min_level_db", -50.0),
+            pad_ms=_req_f("pad_ms", 0.5),
         )
     if etype == "compress":
         return compress_stereo_linked(
             buf,
-            threshold_db=float(params.get("threshold_db", -20.0)),
-            ratio=float(params.get("ratio", 3.0)),
-            knee_db=float(params.get("knee_db", 6.0)),
-            attack_ms=float(params.get("attack_ms", 10.0)),
-            release_ms=float(params.get("release_ms", 120.0)),
-            makeup_db=float(params.get("makeup_db", 0.0)),
+            threshold_db=_req_f("threshold_db", -20.0),
+            ratio=_req_f("ratio", 3.0),
+            knee_db=_req_f("knee_db", 6.0),
+            attack_ms=_req_f("attack_ms", 10.0),
+            release_ms=_req_f("release_ms", 120.0),
+            makeup_db=_req_f("makeup_db", 0.0),
         )
     if etype == "limit":
         return limit_true_peak(
             buf,
-            ceiling_dbtp=float(params.get("ceiling_dbtp", -1.0)),
-            lookahead_ms=float(params.get("lookahead_ms", 5.0)),
-            release_ms=float(params.get("release_ms", 60.0)),
+            ceiling_dbtp=_req_f("ceiling_dbtp", -1.0),
+            lookahead_ms=_req_f("lookahead_ms", 5.0),
+            release_ms=_req_f("release_ms", 60.0),
         )
     if etype == "normalize":
         return normalize_lufs(
             buf,
-            target_lufs=float(params.get("target_lufs", -23.0)),
-            max_true_peak_dbtp=float(params.get("max_true_peak_dbtp", -1.0)),
-            clamp_to_peak=bool(params.get("clamp_to_peak", True)),
+            target_lufs=_req_f("target_lufs", -23.0),
+            max_true_peak_dbtp=_req_f("max_true_peak_dbtp", -1.0),
+            clamp_to_peak=_req_bool("clamp_to_peak", True),
         )
     if etype == "match_rms":
         return match_rms(
             buf,
-            target_rms_dbfs=float(params.get("target_rms_dbfs", -28.0)),
-            max_true_peak_dbtp=float(params.get("max_true_peak_dbtp", -1.0)),
-            clamp_to_peak=bool(params.get("clamp_to_peak", True)),
-            active_threshold_db=float(params["active_threshold_db"]) if params.get("active_threshold_db") is not None else None,
+            target_rms_dbfs=_req_f("target_rms_dbfs", -28.0),
+            max_true_peak_dbtp=_req_f("max_true_peak_dbtp", -1.0),
+            clamp_to_peak=_req_bool("clamp_to_peak", True),
+            active_threshold_db=_opt_f("active_threshold_db"),
             channel=str(params.get("channel", "all")),
         )
     if etype == "swap":
         return swap_channels(buf)
     if etype == "balance":
-        return apply_balance(buf, left_db=float(params.get("left_db", 0.0)), right_db=float(params.get("right_db", 0.0)))
+        return apply_balance(buf, left_db=_req_f("left_db", 0.0), right_db=_req_f("right_db", 0.0))
     if etype == "pan":
-        return apply_pan(buf, float(params["pan"]), law=str(params.get("law", "constant_power")))
+        return apply_pan(buf, _req_f("pan"), law=str(params.get("law", "constant_power")))
     if etype == "width":
-        return apply_stereo_width(buf, float(params["width"]))
+        return apply_stereo_width(buf, _req_f("width"))
     if etype == "ild":
         return apply_ild(
             buf,
-            float(params["ild_db"]),
+            _req_f("ild_db"),
             mode=str(params.get("mode", "delta")),
-            preserve_energy=bool(params.get("preserve_energy", True)),
+            preserve_energy=_req_bool("preserve_energy", True),
         )
     if etype == "itd":
-        return apply_itd(buf, float(params["itd_ms"]))
+        return apply_itd(buf, _req_f("itd_ms"))
     if etype == "time":
         ch_mode = str(params.get("channels", "auto"))
         formant = str(params.get("formant", "preserved"))
+        tempo_v = _req_f("tempo", 1.0)
+        pitch_v = _req_f("pitch_semitones", 0.0)
         out = rubberband_transform(
             buf,
-            tempo=float(params.get("tempo", 1.0)),
-            pitch_semitones=float(params.get("pitch_semitones", 0.0)),
+            tempo=tempo_v,
+            pitch_semitones=pitch_v,
             formant=formant,
             channels=ch_mode,
         )
         return out, {
-            "tempo": float(params.get("tempo", 1.0)),
-            "pitch_semitones": float(params.get("pitch_semitones", 0.0)),
+            "tempo": tempo_v,
+            "pitch_semitones": pitch_v,
             "formant": formant,
             "channels_requested": ch_mode,
             "channels_resolved": out.metadata.get("channels_resolved", ch_mode),
@@ -372,6 +442,8 @@ def apply_effect_chain(
     log: list[dict[str, Any]] = []
     for eff in effects:
         cur, meta = apply_single_effect(cur, eff, base_dir=base_dir)
+        if not np.all(np.isfinite(cur.samples)):
+            raise ValidationError(f"Effect {eff.get('type')!r} produced non-finite or overflowed samples")
         log.append({"type": eff["type"], **meta})
     return cur, log
 
@@ -390,18 +462,18 @@ _REQUIRED_EFFECT_NUMBERS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _probe_source_header(path: Path) -> tuple[int, int]:
-    """Read (sample_rate, channels) from audio header without full PCM decode."""
+def _probe_source_header(path: Path) -> tuple[int, int, int | None]:
+    """Read (sample_rate, channels, frames_or_none) from audio header without full PCM decode."""
     import soundfile as sf
     try:
         info = sf.info(str(path))
-        return int(info.samplerate), int(info.channels)
+        return int(info.samplerate), int(info.channels), int(info.frames)
     except Exception:
         from .ffmpeg import ffprobe_media
         data = ffprobe_media(path)
         for s in data.get("streams") or []:
             if s.get("codec_type") == "audio":
-                return int(s["sample_rate"]), int(s["channels"])
+                return int(s["sample_rate"]), int(s["channels"]), None
         raise ValidationError(f"No readable audio stream found in source: {path}")
 
 
@@ -456,6 +528,9 @@ def _validate_and_resolve_effects(
 
         # Semantic parameter validation matching DSP constraints so `timeline validate` catches errors up front
         if etype == "gain":
+            gdb_eff = _req_num(f"{ec}.gain_db", eff["gain_db"])
+            if not (-200.0 <= gdb_eff <= 120.0):
+                raise ValidationError(f"{ec}.gain_db must be in [-200.0, 120.0], got {gdb_eff}")
             if "fade_ms" in eff:
                 fms = _req_num(f"{ec}.fade_ms", eff["fade_ms"])
                 if fms < 0.0:
@@ -517,7 +592,7 @@ def _validate_and_resolve_effects(
             if d_lo_raw is not None and d_hi_raw is not None:
                 d_lo = _req_num(f"{ec}.detect_low_hz", d_lo_raw)
                 d_hi = _req_num(f"{ec}.detect_high_hz", d_hi_raw)
-                if not (5.0 <= d_lo < d_hi < nyq * 0.97):
+                if not (5.0 <= d_lo < d_hi < nyq * 0.97) or (d_lo / nyq) >= (d_hi / nyq) or (d_hi - d_lo) < max(nyq * 1e-6, 1e-6):
                     raise ValidationError(f"{ec} invalid detector band [{d_lo}, {d_hi}] Hz")
             else:
                 if ft == "peaking" and not (15.0 <= fq <= nyq * 0.94):
@@ -588,25 +663,33 @@ def _validate_and_resolve_effects(
             if not (-30.0 <= ceil <= 0.0) or not (0.1 <= la <= 100.0) or not (1.0 <= rel <= 5000.0):
                 raise ValidationError(f"{ec} limiter parameters out of valid range")
         elif etype == "match_rms":
-            _req_num(f"{ec}.target_rms_dbfs", eff.get("target_rms_dbfs", -28.0))
-            _req_num(f"{ec}.max_true_peak_dbtp", eff.get("max_true_peak_dbtp", -1.0))
+            trms = _req_num(f"{ec}.target_rms_dbfs", eff.get("target_rms_dbfs", -28.0))
+            mtp = _req_num(f"{ec}.max_true_peak_dbtp", eff.get("max_true_peak_dbtp", -1.0))
+            if abs(trms) > 300.0 or abs(mtp) > 300.0:
+                raise ValidationError(f"{ec} target_rms_dbfs/max_true_peak_dbtp out of representable dB range [-300, 300]")
             if "clamp_to_peak" in eff:
                 _req_bool(f"{ec}.clamp_to_peak", eff["clamp_to_peak"])
             if "active_threshold_db" in eff and eff["active_threshold_db"] is not None:
-                _req_num(f"{ec}.active_threshold_db", eff["active_threshold_db"])
+                ath = _req_num(f"{ec}.active_threshold_db", eff["active_threshold_db"])
+                if abs(ath) > 300.0:
+                    raise ValidationError(f"{ec}.active_threshold_db out of representable dB range [-300, 300]: {ath}")
             ch_sel = str(eff.get("channel", "all")).lower()
             if ch_sel not in {"all", "left", "right", "max"}:
                 raise ValidationError(f"{ec}.channel must be one of ['all', 'left', 'right', 'max'], got {ch_sel!r}")
             if ch_sel in {"left", "right"} and channels != 2:
                 raise ValidationError(f"{ec}.channel={ch_sel!r} requires a 2-channel stereo project")
         elif etype == "normalize":
-            _req_num(f"{ec}.target_lufs", eff.get("target_lufs", -23.0))
-            _req_num(f"{ec}.max_true_peak_dbtp", eff.get("max_true_peak_dbtp", -1.0))
+            tl_v = _req_num(f"{ec}.target_lufs", eff.get("target_lufs", -23.0))
+            mtp_v = _req_num(f"{ec}.max_true_peak_dbtp", eff.get("max_true_peak_dbtp", -1.0))
+            if abs(tl_v) > 300.0 or abs(mtp_v) > 300.0:
+                raise ValidationError(f"{ec} target_lufs/max_true_peak_dbtp out of representable dB range [-300, 300]")
             if "clamp_to_peak" in eff:
                 _req_bool(f"{ec}.clamp_to_peak", eff["clamp_to_peak"])
         elif etype == "balance":
-            _req_num(f"{ec}.left_db", eff.get("left_db", 0.0))
-            _req_num(f"{ec}.right_db", eff.get("right_db", 0.0))
+            l_db = _req_num(f"{ec}.left_db", eff.get("left_db", 0.0))
+            r_db = _req_num(f"{ec}.right_db", eff.get("right_db", 0.0))
+            if abs(l_db) > 300.0 or abs(r_db) > 300.0:
+                raise ValidationError(f"{ec} left_db/right_db out of representable dB range [-300, 300]")
         elif etype == "pan":
             pv = _req_num(f"{ec}.pan", eff["pan"])
             if not (-1.0 <= pv <= 1.0):
@@ -619,7 +702,9 @@ def _validate_and_resolve_effects(
             if not (0.0 <= wv <= 2.5):
                 raise ValidationError(f"{ec}.width must be in [0.0, 2.5], got {wv}")
         elif etype == "ild":
-            _req_num(f"{ec}.ild_db", eff["ild_db"])
+            ild_v = _req_num(f"{ec}.ild_db", eff["ild_db"])
+            if abs(ild_v) > 300.0:
+                raise ValidationError(f"{ec}.ild_db out of representable dB range [-300, 300]: {ild_v}")
             md = str(eff.get("mode", "delta"))
             if md not in {"delta", "target"}:
                 raise ValidationError(f"{ec}.mode must be 'delta' or 'target', got {md!r}")
@@ -634,6 +719,8 @@ def _validate_and_resolve_effects(
                 raise ValidationError(
                     f"Effect 'match_eq' in {context}[{idx}] requires 'reference_fingerprint' or 'reference_path'"
                 )
+            if eff.get("reference_fingerprint") is not None:
+                validate_spectral_fingerprint(eff["reference_fingerprint"])
             st = _req_num(f"{ec}.strength", eff.get("strength", 0.75))
             mg = _req_num(f"{ec}.max_gain_db", eff.get("max_gain_db", 6.0))
             fmin = _req_num(f"{ec}.min_freq_hz", eff.get("min_freq_hz", 60.0))
@@ -705,6 +792,7 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
 
     cwd = base_dir or Path.cwd()
     resolved_sources: dict[str, dict[str, Any]] = {}
+    native_source_frames: dict[str, int | None] = {}
     for sid, sdef in sources.items():
         if isinstance(sdef, str):
             raw_path = sdef
@@ -725,7 +813,7 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
                 f"Source {sid!r} SHA-256 mismatch (file changed since recipe was created): "
                 f"expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
             )
-        src_sr, src_ch = _probe_source_header(sp)
+        src_sr, src_ch, src_frames = _probe_source_header(sp)
         if src_sr != sr and not allow_resample:
             raise ValidationError(
                 f"Source {sid!r} sample rate ({src_sr} Hz) != project sample_rate ({sr} Hz); set project.allow_resample=true"
@@ -735,6 +823,9 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
                 f"Source {sid!r} has {src_ch} channel(s), incompatible with {ch}-channel project (silent downmix refused)"
             )
         resolved_sources[sid] = {"path": sp.as_posix(), "sha256": actual_sha}
+        native_source_frames[sid] = (
+            expected_resampled_frames(src_frames, src_sr, sr) if src_frames is not None else None
+        )
 
     prev_ext = recipe.get("external_files") or {}
     expected_ext_hashes: dict[str, str] = {}
@@ -761,14 +852,16 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
         if "mute" in trk:
             _req_bool(f"track[{tid}].mute", trk["mute"])
         if "gain_db" in trk and trk["gain_db"] is not None:
-            _req_num(f"track[{tid}].gain_db", trk["gain_db"])
+            tg = _req_num(f"track[{tid}].gain_db", trk["gain_db"])
+            if not (-200.0 <= tg <= 120.0):
+                raise ValidationError(f"Track {tid!r} gain_db must be in [-200.0, 120.0], got {tg}")
         if trk.get("pan") is not None:
             if ch != 2:
                 raise ValidationError(f"Track {tid!r} pan requires a 2-channel stereo project (got {ch}ch)")
             tp = _req_num(f"track[{tid}].pan", trk["pan"])
             if not (-1.0 <= tp <= 1.0):
                 raise ValidationError(f"Track {tid!r} pan must be in [-1.0, 1.0], got {tp}")
-        clips = trk.get("clips") or []
+        clips = [] if trk.get("clips") is None else trk["clips"]
         if not isinstance(clips, list):
             raise ValidationError(f"Track {tid!r} 'clips' must be a list")
         resolved_clips: list[dict[str, Any]] = []
@@ -779,27 +872,74 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
             src_id = clip.get("source")
             if src_id not in resolved_sources:
                 raise ValidationError(f"Track {tid!r} clip #{c_idx} references unknown source {src_id!r}")
-            at_s = float(clip.get("at_s", 0.0))
-            in_s = float(clip.get("in_s", 0.0))
+            at_s = _req_num(f"track[{tid}].clips[{c_idx}].at_s", clip.get("at_s", 0.0))
+            in_s = _req_num(f"track[{tid}].clips[{c_idx}].in_s", clip.get("in_s", 0.0))
             out_s = clip.get("out_s")
-            fin_s = float(clip.get("fade_in_s", 0.0))
-            fout_s = float(clip.get("fade_out_s", 0.0))
-            if not (math.isfinite(at_s) and math.isfinite(in_s) and math.isfinite(fin_s) and math.isfinite(fout_s)):
-                raise ValidationError(f"Track {tid!r} clip #{c_idx} has non-finite timing values")
-            if at_s < 0.0 or in_s < 0.0:
-                raise ValidationError(f"Track {tid!r} clip #{c_idx} has negative at_s or in_s")
-            if fin_s < 0.0 or fout_s < 0.0:
-                raise ValidationError(f"Track {tid!r} clip #{c_idx} fade_in_s and fade_out_s must be non-negative")
+            fin_s = _req_num(f"track[{tid}].clips[{c_idx}].fade_in_s", clip.get("fade_in_s", 0.0))
+            fout_s = _req_num(f"track[{tid}].clips[{c_idx}].fade_out_s", clip.get("fade_out_s", 0.0))
+            if clip.get("gain_db") is not None:
+                cg = _req_num(f"track[{tid}].clips[{c_idx}].gain_db", clip["gain_db"])
+                if not (-200.0 <= cg <= 120.0):
+                    raise ValidationError(f"Track {tid!r} clip #{c_idx} gain_db must be in [-200.0, 120.0], got {cg}")
+            if not (0.0 <= at_s <= 1e7) or not (0.0 <= in_s <= 1e7):
+                raise ValidationError(f"Track {tid!r} clip #{c_idx} at_s and in_s must be in [0, 1e7] s")
+            if not (0.0 <= fin_s <= 1e7) or not (0.0 <= fout_s <= 1e7):
+                raise ValidationError(f"Track {tid!r} clip #{c_idx} fade_in_s and fade_out_s must be in [0, 1e7] s")
+            fcurve = str(clip.get("fade_curve", "equal_power"))
+            if fcurve not in VALID_FADE_CURVES:
+                raise ValidationError(
+                    f"Track {tid!r} clip #{c_idx} fade_curve must be one of {list(VALID_FADE_CURVES)}, got {fcurve!r}"
+                )
+            at_f = sec_to_frames(at_s, sr)
+            in_f = sec_to_frames(in_s, sr)
+            est_src_f = native_source_frames.get(src_id)
+            out_f_val: float | None = None
+            out_f_int: int | None = None
             if out_s is not None:
-                out_f_val = float(out_s)
-                if not math.isfinite(out_f_val) or out_f_val <= in_s:
-                    raise ValidationError(f"Track {tid!r} clip #{c_idx} out_s must be finite and > in_s")
+                out_f_val = _req_num(f"track[{tid}].clips[{c_idx}].out_s", out_s)
+                if not (0.0 < out_f_val <= 1e7) or out_f_val <= in_s:
+                    raise ValidationError(f"Track {tid!r} clip #{c_idx} out_s must be in (in_s, 1e7] s")
+                out_f_int = sec_to_frames(out_f_val, sr)
+                if out_f_int <= in_f:
+                    raise ValidationError(
+                        f"Track {tid!r} clip #{c_idx} quantized frame span [{in_f}, {out_f_int}) is empty"
+                    )
+                if est_src_f is not None and out_f_int > est_src_f:
+                    raise ValidationError(
+                        f"Track {tid!r} clip #{c_idx} out_s ({out_f_val}s -> frame {out_f_int}) exceeds source length ({est_src_f} frames)"
+                    )
+            elif est_src_f is not None and in_f >= est_src_f:
+                raise ValidationError(
+                    f"Track {tid!r} clip #{c_idx} in_s ({in_s}s -> frame {in_f}) must be < source length ({est_src_f} frames)"
+                )
+
             if clip.get("loop_to_s") is not None:
-                lt_val = float(clip["loop_to_s"])
-                if not math.isfinite(lt_val) or lt_val <= at_s:
-                    raise ValidationError(f"Track {tid!r} clip #{c_idx} loop_to_s must be finite and strictly greater than at_s")
+                lt_val = _req_num(f"track[{tid}].clips[{c_idx}].loop_to_s", clip["loop_to_s"])
+                if not (0.0 < lt_val <= 1e7) or lt_val <= at_s or sec_to_frames(lt_val, sr) <= at_f:
+                    raise ValidationError(
+                        f"Track {tid!r} clip #{c_idx} loop_to_s must quantize strictly after at_s"
+                    )
+            lxf_s = _req_num(f"track[{tid}].clips[{c_idx}].loop_crossfade_s", clip.get("loop_crossfade_s", 0.0))
+            if not (0.0 <= lxf_s <= 1e7):
+                raise ValidationError(f"Track {tid!r} clip #{c_idx} loop_crossfade_s must be in [0, 1e7], got {lxf_s}")
+            if lxf_s > 0.0 and clip.get("loop_to_s") is None:
+                raise ValidationError(f"Track {tid!r} clip #{c_idx} loop_crossfade_s > 0 requires loop_to_s")
+            if lxf_s > 0.0:
+                lxf_f = sec_to_frames(lxf_s, sr)
+                eff_clip_end = out_f_int if out_f_int is not None else est_src_f
+                if eff_clip_end is not None:
+                    clip_len_f = eff_clip_end - in_f
+                    if clip_len_f < 2 or lxf_f > (clip_len_f // 2):
+                        raise ValidationError(
+                            f"Track {tid!r} clip #{c_idx} loop_crossfade_s ({lxf_s}s -> {lxf_f} frames) exceeds half clip length ({max(clip_len_f, 0) // 2} frames)"
+                        )
+            lcurve = str(clip.get("loop_curve", "adaptive"))
+            if lcurve not in VALID_CROSSFADE_CURVES:
+                raise ValidationError(
+                    f"Track {tid!r} clip #{c_idx} loop_curve must be one of {list(VALID_CROSSFADE_CURVES)}, got {lcurve!r}"
+                )
             rc = dict(clip)
-            if rc.get("effects"):
+            if rc.get("effects") is not None:
                 rc["effects"] = _validate_and_resolve_effects(
                     rc["effects"],
                     context=f"track[{tid}].clips[{c_idx}].effects",
@@ -811,20 +951,119 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
                 )
             resolved_clips.append(rc)
 
-        auto = trk.get("automation") or []
+        auto = [] if trk.get("automation") is None else trk["automation"]
         if not isinstance(auto, list):
             raise ValidationError(f"Track {tid!r} 'automation' must be a list")
-        prev_t = -1.0
-        for pt in auto:
-            if not isinstance(pt, dict) or "at_s" not in pt or "gain_db" not in pt:
-                raise ValidationError(f"Track {tid!r} automation point must have 'at_s' and 'gain_db'")
-            t_val = float(pt["at_s"])
-            g_val = float(pt["gain_db"])
-            if not (math.isfinite(t_val) and math.isfinite(g_val)):
-                raise ValidationError(f"Track {tid!r} automation point has non-finite values")
-            if t_val < prev_t:
-                raise ValidationError(f"Track {tid!r} automation points must be sorted by at_s")
-            prev_t = t_val
+        if auto:
+            first_is_lane = isinstance(auto[0], dict) and ("param" in auto[0] or "points" in auto[0])
+            if not first_is_lane:
+                # Legacy gain_db automation points list: [{"at_s": ..., "gain_db": ..., optional "curve": ...}]
+                prev_t = -1.0
+                for pidx, pt in enumerate(auto):
+                    if not isinstance(pt, dict) or "at_s" not in pt or "gain_db" not in pt:
+                        raise ValidationError(
+                            f"Track {tid!r} automation[{pidx}] must have 'at_s' and 'gain_db' (cannot mix legacy points with lane objects)"
+                        )
+                    _check_unknown_keys(pt, {"at_s", "gain_db", "curve"}, f"track[{tid}].automation[{pidx}]")
+                    t_val = _req_num(f"track[{tid}].automation[{pidx}].at_s", pt["at_s"])
+                    g_val = _req_num(f"track[{tid}].automation[{pidx}].gain_db", pt["gain_db"])
+                    if not (0.0 <= t_val <= 1e7):
+                        raise ValidationError(f"Track {tid!r} automation[{pidx}].at_s must be in [0, 1e7], got {t_val}")
+                    if not (-200.0 <= g_val <= 120.0):
+                        raise ValidationError(f"Track {tid!r} automation[{pidx}].gain_db must be in [-200.0, 120.0], got {g_val}")
+                    if t_val < prev_t:
+                        raise ValidationError(f"Track {tid!r} automation points must be sorted by at_s")
+                    if "curve" in pt:
+                        c_name = str(pt["curve"])
+                        if c_name not in VALID_AUTOMATION_CURVES:
+                            raise ValidationError(
+                                f"Track {tid!r} automation[{pidx}].curve must be one of {list(VALID_AUTOMATION_CURVES)}, got {c_name!r}"
+                            )
+                    prev_t = t_val
+            else:
+                nyq_sr = sr * 0.5
+                for lidx, lane in enumerate(auto):
+                    lc = f"track[{tid}].automation[{lidx}]"
+                    if not isinstance(lane, dict) or "param" not in lane or "points" not in lane:
+                        raise ValidationError(
+                            f"{lc} must be a lane object with 'param' and 'points' (cannot mix lane objects with legacy points)"
+                        )
+                    param = str(lane["param"])
+                    if param not in VALID_AUTOMATION_PARAMS:
+                        raise ValidationError(
+                            f"{lc}.param invalid: {param!r}; expected one of {list(VALID_AUTOMATION_PARAMS)}"
+                        )
+                    _check_unknown_keys(lane, ALLOWED_AUTOMATION_LANE_KEYS[param], f"{lc} ({param})")
+                    lane_curve = str(lane.get("curve", "linear"))
+                    if lane_curve not in VALID_AUTOMATION_CURVES:
+                        raise ValidationError(
+                            f"{lc}.curve must be one of {list(VALID_AUTOMATION_CURVES)}, got {lane_curve!r}"
+                        )
+                    if param in {"left_gain_db", "right_gain_db", "ild_db", "pan"} and ch != 2:
+                        raise ValidationError(f"{lc} param {param!r} requires a 2-channel stereo project (got {ch}ch)")
+                    if param == "ild_db" and "preserve_energy" in lane:
+                        _req_bool(f"{lc}.preserve_energy", lane["preserve_energy"])
+                    if param == "pan" and "law" in lane:
+                        plaw = str(lane["law"])
+                        if plaw not in {"constant_power", "linear"}:
+                            raise ValidationError(f"{lc}.law must be 'constant_power' or 'linear', got {plaw!r}")
+                    if param in VALID_AUTOMATED_FILTER_PARAMS:
+                        if "channels" in lane:
+                            if not isinstance(lane["channels"], str):
+                                raise ValidationError(f"{lc}.channels must be a string selector")
+                            csel = lane["channels"].lower()
+                            if csel not in VALID_CHANNEL_SELECTORS:
+                                raise ValidationError(f"{lc}.channels invalid: {csel!r}")
+                            if csel != "both" and ch != 2:
+                                raise ValidationError(f"{lc}.channels={csel!r} requires a 2-channel stereo project")
+                        if param in {"highshelf_gain_db", "lowshelf_gain_db"}:
+                            if "frequency_hz" not in lane:
+                                raise ValidationError(f"{lc} ({param}) requires 'frequency_hz'")
+                            lfq = _req_num(f"{lc}.frequency_hz", lane["frequency_hz"])
+                            if not (1.0 < lfq < nyq_sr * 0.98):
+                                raise ValidationError(f"{lc}.frequency_hz must be in (1.0, {nyq_sr * 0.98:.1f}), got {lfq}")
+                            if "q" in lane and lane["q"] is not None:
+                                lq = _req_num(f"{lc}.q", lane["q"])
+                                if not (0.1 <= lq <= SHELF_MAX_Q):
+                                    raise ValidationError(f"{lc}.q must be in [0.1, {SHELF_MAX_Q:.6f}], got {lq}")
+                        else:
+                            if "order" in lane:
+                                lord = require_strict_int(f"{lc}.order", lane["order"])
+                                if not (1 <= lord <= 6):
+                                    raise ValidationError(f"{lc}.order must be an integer in [1, 6], got {lord}")
+
+                    pts = lane["points"]
+                    if not isinstance(pts, list) or not pts:
+                        raise ValidationError(f"{lc}.points must be a non-empty list")
+                    prev_t = -1.0
+                    for pidx, pt in enumerate(pts):
+                        pc = f"{lc}.points[{pidx}]"
+                        if not isinstance(pt, dict) or "at_s" not in pt or "value" not in pt:
+                            raise ValidationError(f"{pc} must be an object with 'at_s' and 'value'")
+                        _check_unknown_keys(pt, {"at_s", "value", "curve"}, pc)
+                        t_val = _req_num(f"{pc}.at_s", pt["at_s"])
+                        v_val = _req_num(f"{pc}.value", pt["value"])
+                        if not (0.0 <= t_val <= 1e7):
+                            raise ValidationError(f"{pc}.at_s must be in [0, 1e7], got {t_val}")
+                        if t_val < prev_t:
+                            raise ValidationError(f"{lc}.points must be sorted by at_s")
+                        if "curve" in pt:
+                            pcv = str(pt["curve"])
+                            if pcv not in VALID_AUTOMATION_CURVES:
+                                raise ValidationError(f"{pc}.curve must be one of {list(VALID_AUTOMATION_CURVES)}, got {pcv!r}")
+                        if param in {"gain_db", "left_gain_db", "right_gain_db"} and not (-200.0 <= v_val <= 120.0):
+                            raise ValidationError(f"{pc}.value for {param} must be in [-200.0, 120.0], got {v_val}")
+                        elif param == "pan" and not (-1.0 <= v_val <= 1.0):
+                            raise ValidationError(f"{pc}.value for pan must be in [-1.0, 1.0], got {v_val}")
+                        elif param == "ild_db" and abs(v_val) > 60.0:
+                            raise ValidationError(f"{pc}.value for ild_db must be in [-60.0, 60.0], got {v_val}")
+                        elif param in {"highshelf_gain_db", "lowshelf_gain_db"} and abs(v_val) > 24.0:
+                            raise ValidationError(f"{pc}.value for {param} must be in [-24.0, 24.0], got {v_val}")
+                        elif param == "lowpass_hz" and not (10.0 < v_val < nyq_sr * 0.99):
+                            raise ValidationError(f"{pc}.value for lowpass_hz must be in (10.0, {nyq_sr * 0.99:.1f}), got {v_val}")
+                        elif param == "highpass_hz" and not (0.5 < v_val < nyq_sr * 0.99):
+                            raise ValidationError(f"{pc}.value for highpass_hz must be in (0.5, {nyq_sr * 0.99:.1f}), got {v_val}")
+                        prev_t = t_val
 
         if trk.get("ducking") is not None:
             duck = trk["ducking"]
@@ -850,10 +1089,75 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
             if not (1.0 <= att <= 5000.0) or not (5.0 <= rel <= 10000.0):
                 raise ValidationError(f"Track {tid!r} ducking attack_ms/release_ms out of valid range")
 
+        if trk.get("sidechain_dynamic_eq") is not None:
+            raw_sc = trk["sidechain_dynamic_eq"]
+            sc_items = [raw_sc] if isinstance(raw_sc, dict) else raw_sc
+            if not isinstance(sc_items, list) or not sc_items:
+                raise ValidationError(
+                    f"Track {tid!r} 'sidechain_dynamic_eq' must be an object or non-empty list of objects"
+                )
+            nyq_sr = sr * 0.5
+            for sidx, sc_cfg in enumerate(sc_items):
+                scc = f"track[{tid}].sidechain_dynamic_eq[{sidx}]"
+                if not isinstance(sc_cfg, dict):
+                    raise ValidationError(f"{scc} must be an object")
+                _check_unknown_keys(sc_cfg, ALLOWED_SC_DYN_EQ_KEYS, scc)
+                src_trk = sc_cfg.get("source_track")
+                if not isinstance(src_trk, str) or not src_trk.strip():
+                    raise ValidationError(f"{scc} requires non-empty 'source_track'")
+                if src_trk == tid:
+                    raise ValidationError(f"{scc} cannot reference itself as source_track")
+                if "frequency_hz" not in sc_cfg:
+                    raise ValidationError(f"{scc} missing required numeric field 'frequency_hz'")
+                fq = _req_num(f"{scc}.frequency_hz", sc_cfg["frequency_hz"])
+                if not (1.0 < fq < nyq_sr * 0.98):
+                    raise ValidationError(f"{scc}.frequency_hz {fq} out of valid range (1.0, {nyq_sr * 0.98:.1f})")
+                ft = str(sc_cfg.get("filter_type", "peaking"))
+                if ft not in {"peaking", "lowshelf", "highshelf"}:
+                    raise ValidationError(f"{scc}.filter_type invalid: {ft!r}")
+                if "q" in sc_cfg and sc_cfg["q"] is not None:
+                    qv = _req_num(f"{scc}.q", sc_cfg["q"])
+                    if ft in {"lowshelf", "highshelf"} and not (0.1 <= qv <= SHELF_MAX_Q):
+                        raise ValidationError(f"{scc}.q for {ft} must be in [0.1, {SHELF_MAX_Q:.6f}], got {qv}")
+                    if ft == "peaking" and not (0.05 < qv <= 30.0):
+                        raise ValidationError(f"{scc}.q must be in (0.05, 30.0], got {qv}")
+                _req_num(f"{scc}.threshold_db", sc_cfg.get("threshold_db", -30.0))
+                rat = _req_num(f"{scc}.ratio", sc_cfg.get("ratio", 4.0))
+                rng = _req_num(f"{scc}.range_db", sc_cfg.get("range_db", -4.0))
+                att = _req_num(f"{scc}.attack_ms", sc_cfg.get("attack_ms", 15.0))
+                rel = _req_num(f"{scc}.release_ms", sc_cfg.get("release_ms", 120.0))
+                if not (1.0 <= rat <= 50.0) or not (0.05 <= abs(rng) <= 24.0):
+                    raise ValidationError(f"{scc} ratio/range_db out of valid range")
+                if not (0.1 <= att <= 1000.0) or not (1.0 <= rel <= 5000.0):
+                    raise ValidationError(f"{scc} attack_ms/release_ms out of valid range")
+                d_lo_raw, d_hi_raw = sc_cfg.get("detect_low_hz"), sc_cfg.get("detect_high_hz")
+                if (d_lo_raw is None) != (d_hi_raw is None):
+                    raise ValidationError(f"{scc} must specify both detect_low_hz and detect_high_hz, or omit both")
+                if d_lo_raw is not None and d_hi_raw is not None:
+                    d_lo = _req_num(f"{scc}.detect_low_hz", d_lo_raw)
+                    d_hi = _req_num(f"{scc}.detect_high_hz", d_hi_raw)
+                    if not (5.0 <= d_lo < d_hi < nyq_sr * 0.97) or (d_lo / nyq_sr) >= (d_hi / nyq_sr) or (d_hi - d_lo) < max(nyq_sr * 1e-6, 1e-6):
+                        raise ValidationError(f"{scc} invalid detector band [{d_lo}, {d_hi}] Hz")
+                else:
+                    if ft == "peaking" and not (15.0 <= fq <= nyq_sr * 0.94):
+                        raise ValidationError(f"{scc}.frequency_hz must be in [15.0, {nyq_sr * 0.94:.1f}] without explicit detector band")
+                    if ft == "lowshelf" and not (10.0 <= fq < nyq_sr * 0.92):
+                        raise ValidationError(f"{scc}.frequency_hz out of valid lowshelf range")
+                    if ft == "highshelf" and not (20.0 <= fq < nyq_sr * 0.95):
+                        raise ValidationError(f"{scc}.frequency_hz out of valid highshelf range")
+                if "channels" in sc_cfg:
+                    if not isinstance(sc_cfg["channels"], str):
+                        raise ValidationError(f"{scc}.channels must be a string selector")
+                    csel = sc_cfg["channels"].lower()
+                    if csel not in VALID_CHANNEL_SELECTORS:
+                        raise ValidationError(f"{scc}.channels invalid: {csel!r}")
+                    if csel != "both" and ch != 2:
+                        raise ValidationError(f"{scc}.channels={csel!r} requires a 2-channel stereo project")
+
         rt = dict(trk)
         rt["id"] = tid
         rt["clips"] = resolved_clips
-        if rt.get("effects"):
+        if rt.get("effects") is not None:
             rt["effects"] = _validate_and_resolve_effects(
                 rt["effects"],
                 context=f"track[{tid}].effects",
@@ -865,7 +1169,7 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
             )
         resolved_tracks.append(rt)
 
-    # Validate ducking source_track references across all tracks
+    # Validate ducking & sidechain_dynamic_eq source_track references across all tracks
     all_track_ids = {t["id"] for t in resolved_tracks}
     for rt in resolved_tracks:
         if rt.get("ducking"):
@@ -874,6 +1178,15 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
                 raise ValidationError(
                     f"Track {rt['id']!r} ducking references unknown source_track {src_trk!r}; available: {sorted(all_track_ids)}"
                 )
+        if rt.get("sidechain_dynamic_eq") is not None:
+            raw_sc = rt["sidechain_dynamic_eq"]
+            sc_list = [raw_sc] if isinstance(raw_sc, dict) else raw_sc
+            for sidx, sc_cfg in enumerate(sc_list):
+                src_trk = sc_cfg["source_track"]
+                if src_trk not in all_track_ids:
+                    raise ValidationError(
+                        f"Track {rt['id']!r} sidechain_dynamic_eq[{sidx}] references unknown source_track {src_trk!r}; available: {sorted(all_track_ids)}"
+                    )
 
     master = recipe.get("master") or {}
     if not isinstance(master, dict):
@@ -932,16 +1245,138 @@ def validate_recipe(recipe: dict[str, Any], *, base_dir: Path | None = None) -> 
     }
 
 
-def _apply_db_automation(track_arr: np.ndarray, sample_rate: int, points: list[dict[str, Any]]) -> None:
-    if not points or track_arr.shape[0] == 0:
-        return
+def _shape_interp_unit(u: np.ndarray, curve: str) -> np.ndarray:
+    u_c = np.clip(u, 0.0, 1.0)
+    if curve == "linear":
+        return u_c
+    if curve == "cosine":
+        return np.clip(0.5 * (1.0 - np.cos(math.pi * u_c)), 0.0, 1.0)
+    if curve == "s_curve":
+        return np.clip(u_c * u_c * u_c * (u_c * (6.0 * u_c - 15.0) + 10.0), 0.0, 1.0)
+    raise ValidationError(f"Unknown automation curve: {curve!r}")
+
+
+def _eval_automation_curve(
+    n_frames: int,
+    sample_rate: int,
+    points: list[dict[str, Any]],
+    *,
+    value_key: str = "value",
+    default_curve: str = "linear",
+) -> np.ndarray:
+    """Evaluate a piecewise linear/cosine/s_curve automation trajectory across n_frames in float64."""
+    if n_frames <= 0:
+        return np.empty(0, dtype=np.float64)
+    xs = [sec_to_frames(float(p["at_s"]), sample_rate) for p in points]
+    ys = [float(p[value_key]) for p in points]
+    curves = [str(p.get("curve", default_curve)) for p in points]
+
+    out = np.empty(n_frames, dtype=np.float64)
+    if len(xs) == 1:
+        out.fill(ys[0])
+        return out
+
+    # Hold first value before xs[0], last value at/after xs[-1]
+    first_x = xs[0]
+    if first_x > 0:
+        out[: min(first_x, n_frames)] = ys[0]
+    last_x = xs[-1]
+    if last_x < n_frames:
+        out[max(0, last_x) :] = ys[-1]
+
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        y0, y1 = ys[i], ys[i + 1]
+        if x1 <= 0 or x0 >= n_frames:
+            continue
+        if x1 == x0:
+            if 0 <= x1 < n_frames:
+                out[x1] = y1
+            continue
+        s0 = max(0, x0)
+        s1 = min(n_frames, x1)
+        if s1 <= s0:
+            continue
+        u = (np.arange(s0, s1, dtype=np.float64) - float(x0)) / float(x1 - x0)
+        w = _shape_interp_unit(u, curves[i + 1])
+        lo_y, hi_y = (y0, y1) if y0 <= y1 else (y1, y0)
+        out[s0:s1] = np.clip(y0 + (y1 - y0) * w, lo_y, hi_y)
+    return out
+
+
+def _apply_track_automation(
+    track_arr: np.ndarray,
+    sample_rate: int,
+    automation: list[dict[str, Any]],
+) -> np.ndarray:
+    """Apply legacy gain_db points or generalized parameter automation lanes in float64."""
+    if not automation or track_arr.shape[0] == 0:
+        return track_arr
     n = track_arr.shape[0]
-    xs = np.array([sec_to_frames(float(p["at_s"]), sample_rate) for p in points], dtype=np.float64)
-    ys = np.array([float(p["gain_db"]) for p in points], dtype=np.float64)
-    idx = np.arange(n, dtype=np.float64)
-    gain_db_curve = np.interp(idx, xs, ys, left=ys[0], right=ys[-1])
-    gain_lin = np.power(10.0, gain_db_curve / 20.0)[:, np.newaxis]
-    track_arr *= gain_lin
+    cur = track_arr
+
+    is_lane_list = isinstance(automation[0], dict) and ("param" in automation[0] or "points" in automation[0])
+    if not is_lane_list:
+        gain_db_curve = _eval_automation_curve(n, sample_rate, automation, value_key="gain_db", default_curve="linear")
+        cur *= np.power(10.0, gain_db_curve / 20.0)[:, np.newaxis]
+        return cur
+
+    for lane in automation:
+        param = str(lane["param"])
+        default_curve = str(lane.get("curve", "linear"))
+        vals = _eval_automation_curve(n, sample_rate, lane["points"], value_key="value", default_curve=default_curve)
+        if param == "gain_db":
+            cur *= np.power(10.0, vals / 20.0)[:, np.newaxis]
+        elif param == "left_gain_db":
+            cur[:, 0] *= np.power(10.0, vals / 20.0)
+        elif param == "right_gain_db":
+            cur[:, 1] *= np.power(10.0, vals / 20.0)
+        elif param == "ild_db":
+            preserve_energy = bool(lane.get("preserve_energy", True))
+            ratio = np.power(10.0, vals / 20.0)
+            if preserve_energy:
+                # Exact global stereo energy conservation dividing directly by peak_in (overflow-free even for subnormals)
+                u_r = np.sqrt(2.0 / (ratio * ratio + 1.0))
+                u_l = u_r * ratio
+                peak_in = float(np.max(np.abs(cur))) if cur.size else 0.0
+                if peak_in > 0.0:
+                    c0 = cur[:, 0] / peak_in
+                    c1 = cur[:, 1] / peak_in
+                    e_in = float(np.sum(c0 * c0 + c1 * c1))
+                    e_raw = float(np.sum((u_l * c0) ** 2 + (u_r * c1) ** 2))
+                    scale = math.sqrt(e_in / e_raw) if (e_in > 0.0 and e_raw > 0.0) else 1.0
+                else:
+                    scale = 1.0
+                g_l = scale * u_l
+                g_r = scale * u_r
+            else:
+                g_l = np.power(10.0, vals / 40.0)
+                g_r = np.power(10.0, -vals / 40.0)
+            cur[:, 0] *= g_l
+            cur[:, 1] *= g_r
+        elif param == "pan":
+            law = str(lane.get("law", "constant_power"))
+            t = (vals + 1.0) * 0.5
+            if law == "constant_power":
+                g_l = np.cos(t * (math.pi * 0.5)) * math.sqrt(2.0)
+                g_r = np.sin(t * (math.pi * 0.5)) * math.sqrt(2.0)
+            else:
+                g_l = (1.0 - t) * 2.0
+                g_r = t * 2.0
+            cur[:, 0] *= g_l
+            cur[:, 1] *= g_r
+        elif param in VALID_AUTOMATED_FILTER_PARAMS:
+            cur = apply_automated_filter_array(
+                cur,
+                sample_rate,
+                param,
+                vals,
+                frequency_hz=float(lane["frequency_hz"]) if lane.get("frequency_hz") is not None else None,
+                q=float(lane["q"]) if lane.get("q") is not None else None,
+                order=int(lane.get("order", 2)),
+                channels=str(lane.get("channels", "both")),
+            )
+    return cur
 
 
 def render_timeline(
@@ -994,20 +1429,22 @@ def render_timeline(
                 )
             cbuf = AudioBuffer(samples=src.samples[in_f:out_f].copy(), sample_rate=sr)
 
-            # Optional clip loop/trim to exact end time (useful for room-tone beds)
+            # Optional clip loop/trim to exact end time (with optional seamless loop crossfade)
             loop_to_s = clip.get("loop_to_s")
             at_f = sec_to_frames(float(clip.get("at_s", 0.0)), sr)
+            loop_meta: dict[str, Any] | None = None
             if loop_to_s is not None:
                 target_end_f = sec_to_frames(float(loop_to_s), sr)
                 need_f = max(0, target_end_f - at_f)
                 if need_f <= 0:
                     raise ValidationError(f"Clip loop_to_s ({loop_to_s}) must be after at_s")
-                if need_f > cbuf.frames and cbuf.frames > 0:
-                    reps = int(math.ceil(need_f / cbuf.frames))
-                    tiled = np.tile(cbuf.samples, (reps, 1))[:need_f]
-                    cbuf = AudioBuffer(samples=tiled, sample_rate=sr)
-                elif need_f < cbuf.frames:
-                    cbuf = AudioBuffer(samples=cbuf.samples[:need_f].copy(), sample_rate=sr)
+                cbuf, loop_meta = loop_audio_seamless(
+                    cbuf,
+                    need_f,
+                    crossfade_s=float(clip.get("loop_crossfade_s", 0.0)),
+                    curve=str(clip.get("loop_curve", "adaptive")),
+                )
+                collected_warnings.extend(loop_meta.get("warnings") or [])
 
             clog: list[dict[str, Any]] = []
             if clip.get("effects"):
@@ -1028,14 +1465,17 @@ def render_timeline(
 
             end_f = at_f + cbuf.frames
             total_frames = max(total_frames, end_f)
-            clip_items.append((at_f, cbuf, {
+            clip_info_entry: dict[str, Any] = {
                 "source": clip["source"],
                 "at_frame": at_f,
                 "end_frame": end_f,
                 "in_frame": in_f,
                 "out_frame": out_f,
                 "effects": clog,
-            }))
+            }
+            if loop_meta is not None:
+                clip_info_entry["loop"] = {k: v for k, v in loop_meta.items() if k != "warnings"}
+            clip_items.append((at_f, cbuf, clip_info_entry))
         rendered_tracks.append((trk, clip_items))
 
     if total_frames == 0:
@@ -1069,7 +1509,7 @@ def render_timeline(
 
         t64 = t_buf.samples.astype(np.float64)
         if trk.get("automation"):
-            _apply_db_automation(t64, sr, trk["automation"])
+            t64 = _apply_track_automation(t64, sr, trk["automation"])
         if trk.get("gain_db"):
             t64 *= db_to_linear(float(trk["gain_db"]))
 
@@ -1118,13 +1558,57 @@ def render_timeline(
                 collected_warnings.append(
                     f"Track {tid!r} ducking skipped because source_track {src_id!r} is muted or empty."
                 )
+        if trk.get("sidechain_dynamic_eq") is not None:
+            raw_sc = trk["sidechain_dynamic_eq"]
+            sc_list = [raw_sc] if isinstance(raw_sc, dict) else raw_sc
+            sc_logs: list[dict[str, Any]] = []
+            for sc_cfg in sc_list:
+                src_id = str(sc_cfg["source_track"])
+                sc_arr = track_arrays_by_id.get(src_id)
+                if sc_arr is not None:
+                    t64, sc_meta = apply_sidechain_dynamic_eq_array(
+                        t64,
+                        sc_arr,
+                        sr,
+                        frequency_hz=float(sc_cfg["frequency_hz"]),
+                        q=float(sc_cfg["q"]) if sc_cfg.get("q") is not None else None,
+                        threshold_db=float(sc_cfg.get("threshold_db", -30.0)),
+                        ratio=float(sc_cfg.get("ratio", 4.0)),
+                        range_db=float(sc_cfg.get("range_db", -4.0)),
+                        attack_ms=float(sc_cfg.get("attack_ms", 15.0)),
+                        release_ms=float(sc_cfg.get("release_ms", 120.0)),
+                        filter_type=str(sc_cfg.get("filter_type", "peaking")),
+                        detect_low_hz=float(sc_cfg["detect_low_hz"]) if sc_cfg.get("detect_low_hz") is not None else None,
+                        detect_high_hz=float(sc_cfg["detect_high_hz"]) if sc_cfg.get("detect_high_hz") is not None else None,
+                        channels=str(sc_cfg.get("channels", "both")),
+                    )
+                    sc_logs.append({"source_track": src_id, **sc_meta})
+                else:
+                    sc_logs.append({
+                        "source_track": src_id,
+                        "frequency_hz": float(sc_cfg["frequency_hz"]),
+                        "triggered": False,
+                        "max_applied_gain_change_db": 0.0,
+                        "active_ratio": 0.0,
+                        "skipped": True,
+                        "reason": "source_track_muted_or_empty",
+                    })
+                    collected_warnings.append(
+                        f"Track {tid!r} sidechain_dynamic_eq skipped because source_track {src_id!r} is muted or empty."
+                    )
+            summary_entry["sidechain_dynamic_eq"] = sc_logs
         final_track_arrays.append(t64)
         track_summaries.append(summary_entry)
 
     bus_frames = max(arr.shape[0] for arr in final_track_arrays)
     master_bus = np.zeros((bus_frames, ch), dtype=np.float64)
     for t64 in final_track_arrays:
+        if not np.all(np.isfinite(t64)):
+            raise ValidationError("Track rendering produced non-finite samples")
         master_bus[: t64.shape[0]] += t64
+
+    if not np.all(np.isfinite(master_bus)) or (master_bus.size and float(np.max(np.abs(master_bus))) > 1e30):
+        raise ValidationError("Master bus rendering produced non-finite or overflowed samples")
 
     pre_master_buf = AudioBuffer(samples=master_bus.astype(np.float32), sample_rate=sr)
     pre_master_metrics = analyze_buffer(pre_master_buf, include_bands=False)
@@ -1139,6 +1623,8 @@ def render_timeline(
         )
         for item in master_effects_log:
             collected_warnings.extend(item.get("warnings") or [])
+    if not np.all(np.isfinite(final_buf.samples)):
+        raise ValidationError("Rendered timeline produced non-finite samples")
 
     return final_buf, {
         "resolved_recipe": resolved,

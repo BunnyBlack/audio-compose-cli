@@ -104,6 +104,8 @@ def apply_ild(
     """
     _require_stereo(buf, "ild")
     ild_db = require_finite_num("ild_db", ild_db)
+    if abs(ild_db) > 300.0:
+        raise ValidationError(f"ild_db out of representable dB range [-300, 300]: {ild_db}")
     preserve_energy = require_strict_bool("preserve_energy", preserve_energy)
     x64 = buf.samples.astype(np.float64)
     el = float(np.mean(x64[:, 0] ** 2)) if x64.shape[0] else 0.0

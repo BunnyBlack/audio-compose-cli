@@ -386,6 +386,43 @@ def _cmd_analyze_frames(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def _cmd_analyze_seam(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    from audio_engine.model import file_transaction, validate_distinct_paths
+
+    in_a = Path(args.input)
+    in_b = Path(args.second) if args.second else in_a
+    jout = Path(args.json_out) if args.json_out else None
+    same_file = args.second is None or (in_a.resolve() == in_b.resolve())
+    all_inputs = [in_a] if same_file else [in_a, in_b]
+    if jout is not None:
+        validate_distinct_paths(all_inputs, [jout], allow_overwrite=args.overwrite)
+
+    buf_a = eng.load_audio(in_a)
+    buf_b = buf_a if same_file else eng.load_audio(
+        in_b,
+        target_sr=buf_a.sample_rate,
+        allow_resample=args.allow_resample,
+        target_channels=buf_a.channels,
+    )
+    seam = eng.analyze_seam(buf_a, buf_b, overlap_s=args.overlap_s, probe_s=args.probe_s)
+    report: dict[str, Any] = {
+        "status": "ok",
+        "command": "analyze seam",
+        "schema_version": SCHEMA_VERSION,
+        "mode": "self_loop" if args.second is None else "pair",
+        "first_path": in_a.resolve().as_posix(),
+        "second_path": in_b.resolve().as_posix(),
+        "seam": seam,
+        "warnings": seam.get("warnings") or [],
+    }
+    if jout is not None:
+        with file_transaction([jout]):
+            jout.write_text(eng.dumps_strict_json(report) + "\n", encoding="utf-8")
+        report["json_out"] = jout.resolve().as_posix()
+    return report
+
+
 def _cmd_edit_trim_bounded(args: argparse.Namespace) -> dict[str, Any]:
     eng = _load_engine()
     from audio_engine.model import sec_to_frames
@@ -912,6 +949,54 @@ def _cmd_tone_match_eq(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _cmd_tone_sidechain_dynamic_eq(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    in_path = Path(args.input)
+    sc_path = Path(args.sidechain)
+    hdr = eng.probe_audio_header(in_path)
+    sc_hdr = eng.probe_audio_header(sc_path)
+    target_sr = int(hdr["sample_rate"])
+    sc_orig_sr = int(sc_hdr["sample_rate"])
+    sc_buf = eng.load_audio(sc_path, target_sr=target_sr, allow_resample=args.allow_resample)
+    return _run_single_input_transform(
+        "tone sidechain-dynamic-eq",
+        args,
+        lambda e, b: e.sidechain_dynamic_eq(
+            b,
+            sc_buf,
+            frequency_hz=args.frequency_hz,
+            q=args.q,
+            threshold_db=args.threshold_db,
+            ratio=args.ratio,
+            range_db=args.range_db,
+            attack_ms=args.attack_ms,
+            release_ms=args.release_ms,
+            filter_type=args.filter_type,
+            detect_low_hz=args.detect_low_hz,
+            detect_high_hz=args.detect_high_hz,
+            channels=args.channels,
+        ),
+        extra_inputs=[sc_path],
+        recipe_extra={
+            "sidechain": sc_path.resolve().as_posix(),
+            "allow_resample": bool(args.allow_resample),
+            "sidechain_original_sample_rate": sc_orig_sr,
+            "sidechain_resampled": bool(sc_orig_sr != target_sr),
+            "frequency_hz": args.frequency_hz,
+            "q": args.q,
+            "threshold_db": args.threshold_db,
+            "ratio": args.ratio,
+            "range_db": args.range_db,
+            "attack_ms": args.attack_ms,
+            "release_ms": args.release_ms,
+            "filter_type": args.filter_type,
+            "detect_low_hz": args.detect_low_hz,
+            "detect_high_hz": args.detect_high_hz,
+            "channels": args.channels,
+        },
+    )
+
+
 def _cmd_restore_declick(args: argparse.Namespace) -> dict[str, Any]:
     eng = _load_engine()
 
@@ -1181,6 +1266,16 @@ def build_parser() -> JsonArgumentParser:
     p_af.add_argument("--overwrite", action="store_true")
     p_af.set_defaults(handler=_cmd_analyze_frames)
 
+    p_as = an_sub.add_parser("seam", help="Diagnose butt-join discontinuity, level step, and overlap phase correlation (pair or self-loop)")
+    p_as.add_argument("--input", required=True, help="First audio file (or single file for self-loop seam inspection)")
+    p_as.add_argument("--second", default=None, help="Optional second audio file (omit to inspect self-loop tail->head seam)")
+    p_as.add_argument("--overlap-s", type=float, default=0.05, help="Overlap duration in seconds for crossfade correlation simulation")
+    p_as.add_argument("--probe-s", type=float, default=0.05, help="Edge probe window in seconds for level/floor step measurement")
+    p_as.add_argument("--allow-resample", action="store_true")
+    p_as.add_argument("--json-out", default=None)
+    p_as.add_argument("--overwrite", action="store_true")
+    p_as.set_defaults(handler=_cmd_analyze_seam)
+
     # verify
     p_ver = sub.add_parser("verify", help="Verify an audio file against QA gates (exit code 2 on violation)")
     p_ver.add_argument("--input", required=True)
@@ -1321,7 +1416,7 @@ def build_parser() -> JsonArgumentParser:
     p_cc.add_argument("--inputs", nargs="+", required=True)
     p_cc.add_argument("--crossfade-s", type=float, default=0.0)
     p_cc.add_argument("--gap-s", type=float, default=0.0)
-    p_cc.add_argument("--curve", choices=["equal_power", "linear", "cosine"], default="equal_power")
+    p_cc.add_argument("--curve", choices=["equal_power", "linear", "cosine", "adaptive"], default="equal_power")
     p_cc.add_argument("--sample-rate", type=int, default=None)
     p_cc.add_argument("--allow-resample", action="store_true")
     _add_common_output_args(p_cc)
@@ -1494,6 +1589,24 @@ def build_parser() -> JsonArgumentParser:
     p_meq.add_argument("--fir-taps", type=int, default=1025)
     _add_common_output_args(p_meq)
     p_meq.set_defaults(handler=_cmd_tone_match_eq)
+
+    p_sdeq = tn_sub.add_parser("sidechain-dynamic-eq", help="Apply external sidechain dynamic EQ keyed by a second audio file")
+    p_sdeq.add_argument("--input", required=True, help="Target audio file to shape")
+    p_sdeq.add_argument("--sidechain", required=True, help="Key/sidechain audio file driving dynamic gain")
+    p_sdeq.add_argument("--frequency-hz", type=float, required=True)
+    p_sdeq.add_argument("--q", type=float, default=None, help="Filter Q (default: 2.0 for peaking, 0.7071 monotonic for shelves)")
+    p_sdeq.add_argument("--threshold-db", type=float, default=-30.0)
+    p_sdeq.add_argument("--ratio", type=float, default=4.0)
+    p_sdeq.add_argument("--range-db", type=float, default=-4.0)
+    p_sdeq.add_argument("--attack-ms", type=float, default=15.0)
+    p_sdeq.add_argument("--release-ms", type=float, default=120.0)
+    p_sdeq.add_argument("--filter-type", choices=["peaking", "lowshelf", "highshelf"], default="peaking")
+    p_sdeq.add_argument("--detect-low-hz", type=float, default=None)
+    p_sdeq.add_argument("--detect-high-hz", type=float, default=None)
+    p_sdeq.add_argument("--channels", choices=["both", "left", "right", "mid", "side"], default="both")
+    p_sdeq.add_argument("--allow-resample", action="store_true")
+    _add_common_output_args(p_sdeq)
+    p_sdeq.set_defaults(handler=_cmd_tone_sidechain_dynamic_eq)
 
     # restore
     p_re = sub.add_parser("restore", help="Audio restoration: spectral denoise, dynamic de-esser, and click repair")

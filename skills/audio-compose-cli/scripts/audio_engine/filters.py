@@ -279,6 +279,206 @@ def _envelope_follower(det: np.ndarray, sample_rate: int, attack_ms: float, rele
     return env
 
 
+def _prepare_dynamic_eq_spec(
+    sample_rate: int,
+    *,
+    frequency_hz: float,
+    q: float | None = None,
+    threshold_db: float = -24.0,
+    ratio: float = 3.0,
+    range_db: float = -6.0,
+    attack_ms: float = 5.0,
+    release_ms: float = 60.0,
+    filter_type: str = "peaking",
+    detect_low_hz: float | None = None,
+    detect_high_hz: float | None = None,
+    label: str = "dynamic_eq",
+) -> dict[str, Any]:
+    """Validate and precompute filter/detector SOS coefficients for dynamic EQ and sidechain dynamic EQ."""
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise ValidationError(f"{label} sample_rate must be a positive integer, got {sample_rate!r}")
+    frequency_hz = _require_finite_num(f"{label} frequency_hz", frequency_hz)
+    threshold_db = _require_finite_num(f"{label} threshold_db", threshold_db)
+    ratio = _require_finite_num(f"{label} ratio", ratio)
+    range_db = _require_finite_num(f"{label} range_db", range_db)
+    attack_ms = _require_finite_num(f"{label} attack_ms", attack_ms)
+    release_ms = _require_finite_num(f"{label} release_ms", release_ms)
+
+    if filter_type not in {"peaking", "lowshelf", "highshelf"}:
+        raise ValidationError(f"Unknown EQ filter_type {filter_type!r}; use peaking, lowshelf, or highshelf")
+    if q is None:
+        q_val = SHELF_MAX_Q if filter_type in {"lowshelf", "highshelf"} else 2.0
+    else:
+        q_val = _require_finite_num(f"{label} q", q)
+    if filter_type in {"lowshelf", "highshelf"}:
+        if not (0.1 <= q_val <= SHELF_MAX_Q):
+            raise ValidationError(
+                f"{label} {filter_type} requires monotonic Q in [0.1, {SHELF_MAX_Q:.6f}] to prevent shelf resonance overshoot (got {q_val})"
+            )
+        q_eff = q_val
+    else:
+        if q_val <= 0.05 or q_val > 30.0:
+            raise ValidationError(f"{label} Q must be in (0.05, 30.0], got {q_val}")
+        q_eff = q_val
+
+    if ratio < 1.0 or ratio > 50.0:
+        raise ValidationError(f"{label} ratio must be in [1.0, 50.0], got {ratio}")
+    if abs(range_db) < 0.05 or abs(range_db) > 24.0:
+        raise ValidationError(f"{label} range_db magnitude must be in [0.05, 24.0], got {range_db}")
+    if attack_ms < 0.1 or attack_ms > 1000.0 or release_ms < 1.0 or release_ms > 5000.0:
+        raise ValidationError(f"{label} attack_ms must be in [0.1, 1000] and release_ms in [1, 5000]")
+
+    nyq = sample_rate * 0.5
+    is_shelf = filter_type in {"lowshelf", "highshelf"}
+    sos_max = _rbj_biquad_sos(frequency_hz, sample_rate, range_db, q_eff, filter_type)
+    sos_shelf_half = _rbj_biquad_sos(frequency_hz, sample_rate, range_db * 0.5, q_eff, filter_type) if is_shelf else None
+
+    if (detect_low_hz is None) != (detect_high_hz is None):
+        raise ValidationError("Specify both detect_low_hz and detect_high_hz, or omit both")
+    if detect_low_hz is not None and detect_high_hz is not None:
+        d_lo = _require_finite_num(f"{label} detect_low_hz", detect_low_hz)
+        d_hi = _require_finite_num(f"{label} detect_high_hz", detect_high_hz)
+        if not (5.0 <= d_lo < d_hi < nyq * 0.97) or (d_lo / nyq) >= (d_hi / nyq) or (d_hi - d_lo) < max(nyq * 1e-6, 1e-6):
+            raise ValidationError(f"Invalid detector band [{d_lo}, {d_hi}] Hz for sample_rate={sample_rate}")
+        sos_det = signal.butter(2, [d_lo / nyq, d_hi / nyq], btype="bandpass", output="sos")
+    elif filter_type == "lowshelf":
+        if not (10.0 <= frequency_hz < nyq * 0.92):
+            raise ValidationError(
+                f"{label} lowshelf frequency_hz must be in [10.0, {nyq * 0.92:.1f}) without explicit detector band, got {frequency_hz}"
+            )
+        d_lo = 0.0
+        d_hi = min(max(frequency_hz * 1.25, frequency_hz + 5.0), nyq * 0.96)
+        sos_det = signal.butter(2, d_hi / nyq, btype="lowpass", output="sos")
+    elif filter_type == "highshelf":
+        if not (20.0 <= frequency_hz < nyq * 0.95):
+            raise ValidationError(
+                f"{label} highshelf frequency_hz must be in [20.0, {nyq * 0.95:.1f}) without explicit detector band, got {frequency_hz}"
+            )
+        d_lo = max(min(frequency_hz * 0.8, frequency_hz - 5.0), 10.0)
+        d_hi = nyq
+        sos_det = signal.butter(2, d_lo / nyq, btype="highpass", output="sos")
+    else:
+        if not (15.0 <= frequency_hz <= nyq * 0.94):
+            raise ValidationError(
+                f"{label} peaking frequency_hz must be in [15.0, {nyq * 0.94:.1f}] without explicit detector band, got {frequency_hz}"
+            )
+        half_bw = frequency_hz / (2.0 * max(q_eff, 0.25))
+        d_lo = max(5.0, min(frequency_hz - half_bw, frequency_hz * 0.92))
+        d_hi = min(nyq * 0.97, max(frequency_hz + half_bw, frequency_hz * 1.08))
+        if not (0.0 < d_lo < frequency_hz < d_hi < nyq * 0.98):
+            raise ValidationError(
+                f"Could not construct valid default detector band around {frequency_hz} Hz (sample_rate={sample_rate}); "
+                "specify detect_low_hz and detect_high_hz explicitly"
+            )
+        sos_det = signal.butter(2, [d_lo / nyq, d_hi / nyq], btype="bandpass", output="sos")
+
+    g_max_lin = db_to_linear(range_db)
+    q_reported = (math.floor(float(q_eff) * 1e6) / 1e6) if is_shelf else round(float(q_eff), 6)
+    return {
+        "sample_rate": sample_rate,
+        "frequency_hz": float(frequency_hz),
+        "q_eff": float(q_eff),
+        "q_reported": q_reported,
+        "filter_type": filter_type,
+        "is_shelf": is_shelf,
+        "threshold_db": float(threshold_db),
+        "ratio": float(ratio),
+        "range_db": float(range_db),
+        "attack_ms": float(attack_ms),
+        "release_ms": float(release_ms),
+        "d_lo": float(d_lo),
+        "d_hi": float(d_hi),
+        "sos_max": sos_max,
+        "sos_shelf_half": sos_shelf_half,
+        "sos_det": sos_det,
+        "denom_lin": g_max_lin - 1.0,
+    }
+
+
+def _compute_dynamic_eq_weights(det_x64: np.ndarray, spec: dict[str, Any]) -> tuple[np.ndarray, float, float]:
+    """Compute per-frame dynamic EQ activation weights w in [0, 1] and telemetry from detector signal."""
+    n = det_x64.shape[0]
+    if n == 0:
+        return np.zeros((0, 1), dtype=np.float64), 0.0, 0.0
+    sos_det = spec["sos_det"]
+    det_sig = signal.sosfiltfilt(sos_det, det_x64, axis=0) if n > 30 else signal.sosfilt(sos_det, det_x64, axis=0)
+    det = np.max(np.abs(det_sig), axis=1)
+    env = _envelope_follower(det, spec["sample_rate"], spec["attack_ms"], spec["release_ms"])
+    # Digital silence (env <= 1e-12) must never trigger dynamic EQ regardless of threshold_db
+    env_db = 20.0 * np.log10(np.maximum(env, 1e-12))
+    over_db = np.where(env > 1e-12, np.maximum(env_db - spec["threshold_db"], 0.0), 0.0)
+    mag_db = np.minimum(over_db * (1.0 - 1.0 / spec["ratio"]), abs(spec["range_db"]))
+    max_gain_change = float(np.max(mag_db)) if mag_db.size else 0.0
+    active_ratio = float(np.mean(mag_db > 0.05)) if mag_db.size else 0.0
+    if max_gain_change <= 1e-6:
+        return np.zeros((n, 1), dtype=np.float64), max_gain_change, active_ratio
+    signed_db = -mag_db if spec["range_db"] < 0.0 else mag_db
+    target_lin = np.power(10.0, signed_db / 20.0)
+    w = np.clip((target_lin - 1.0) / spec["denom_lin"], 0.0, 1.0)[:, np.newaxis]
+    return w, max_gain_change, active_ratio
+
+
+def _sos_settling_frames(
+    sos: np.ndarray,
+    *,
+    target_decay: float = 1e-4,
+    min_frames: int = 64,
+    max_frames: int = 192000,
+    include_zeros: bool = False,
+) -> int:
+    """Estimate impulse-response settling length from SOS maximum pole (and optional zero) radius."""
+    try:
+        zeros, poles, _ = signal.sos2zpk(sos)
+    except Exception:
+        return min_frames
+    radii: list[float] = []
+    if poles.size > 0:
+        radii.append(float(np.max(np.abs(poles))))
+    if include_zeros and zeros.size > 0:
+        z_abs = np.abs(zeros)
+        z_eff = np.where(z_abs > 1.0, 1.0 / z_abs, z_abs)
+        radii.append(float(np.max(z_eff)))
+    if not radii:
+        return min_frames
+    r_max = max(radii)
+    if not (0.0 < r_max < 1.0):
+        return max_frames if r_max >= 1.0 else min_frames
+    r_eff = min(r_max, 1.0 - 1e-12)
+    est = int(math.ceil(math.log(target_decay) / math.log(r_eff)))
+    return max(min_frames, min(est, max_frames))
+
+
+def _apply_dynamic_eq_with_weights(x64: np.ndarray, w: np.ndarray, max_gain_change: float, spec: dict[str, Any]) -> np.ndarray:
+    """Apply precomputed activation weights w in [0, 1] to float64 (frames, ch) audio."""
+    n = x64.shape[0]
+    if n == 0 or max_gain_change <= 1e-6:
+        return x64.copy()
+    if spec["is_shelf"]:
+        # Symmetric self-adjoint zero-padded FFT operator: y = x + sqrt(w) * (P^T (|H_max| - I) P) (sqrt(w) * x).
+        # Guarantees exact 0 <= T <= I (cut never increases energy), T >= I (boost never decreases energy),
+        # full pole+zero settling zero-padding (since |H(e^jw)| = sqrt(H(z)H(z^-1)) has branch points at both
+        # poles and zeros) to eliminate circular wrap-around across arbitrary lengths/sample rates/Q,
+        # and exact equivalence to (1 - w)*x + w*H(x) for constant w.
+        pad = _sos_settling_frames(
+            spec["sos_max"],
+            target_decay=1e-7,
+            min_frames=64,
+            max_frames=4194304,
+            include_zeros=True,
+        )
+        n_fft = 1 << int(math.ceil(math.log2(n + 2 * pad)))
+        freqs_s = np.fft.rfftfreq(n_fft, d=1.0 / float(spec["sample_rate"]))
+        _, h_s = signal.sosfreqz(spec["sos_max"], worN=freqs_s, fs=spec["sample_rate"])
+        delta_h = (np.abs(h_s) - 1.0)[:, np.newaxis]
+        sw = np.sqrt(np.clip(w, 0.0, 1.0))
+        swx = sw * x64
+        xp = np.pad(swx, ((pad, pad), (0, 0)), mode="constant")
+        diff = np.fft.irfft(np.fft.rfft(xp, n=n_fft, axis=0) * delta_h, n=n_fft, axis=0)[pad : pad + n]
+        return x64 + sw * diff
+    y_max = signal.sosfilt(spec["sos_max"], x64, axis=0)
+    return x64 + w * (y_max - x64)
+
+
 def dynamic_eq(
     buf: AudioBuffer,
     *,
@@ -301,136 +501,415 @@ def dynamic_eq(
     Shelf modes enforce monotonic Q <= 1/sqrt(2) (~0.7071) so dynamic cuts/boosts never invert polarity
     or resonate beyond range_db.
     """
-    frequency_hz = _require_finite_num("dynamic_eq frequency_hz", frequency_hz)
-    threshold_db = _require_finite_num("dynamic_eq threshold_db", threshold_db)
-    ratio = _require_finite_num("dynamic_eq ratio", ratio)
-    range_db = _require_finite_num("dynamic_eq range_db", range_db)
-    attack_ms = _require_finite_num("dynamic_eq attack_ms", attack_ms)
-    release_ms = _require_finite_num("dynamic_eq release_ms", release_ms)
-
-    if filter_type not in {"peaking", "lowshelf", "highshelf"}:
-        raise ValidationError(f"Unknown EQ filter_type {filter_type!r}; use peaking, lowshelf, or highshelf")
-    if q is None:
-        q_val = SHELF_MAX_Q if filter_type in {"lowshelf", "highshelf"} else 2.0
-    else:
-        q_val = _require_finite_num("dynamic_eq q", q)
-    if filter_type in {"lowshelf", "highshelf"}:
-        if not (0.1 <= q_val <= SHELF_MAX_Q):
-            raise ValidationError(
-                f"Dynamic EQ {filter_type} requires monotonic Q in [0.1, {SHELF_MAX_Q:.6f}] to prevent shelf resonance overshoot (got {q_val})"
-            )
-        q_eff = q_val
-    else:
-        if q_val <= 0.05 or q_val > 30.0:
-            raise ValidationError(f"Dynamic EQ Q must be in (0.05, 30.0], got {q_val}")
-        q_eff = q_val
-
-    if ratio < 1.0 or ratio > 50.0:
-        raise ValidationError(f"Dynamic EQ ratio must be in [1.0, 50.0], got {ratio}")
-    if abs(range_db) < 0.05 or abs(range_db) > 24.0:
-        raise ValidationError(f"Dynamic EQ range_db magnitude must be in [0.05, 24.0], got {range_db}")
-    if attack_ms < 0.1 or attack_ms > 1000.0 or release_ms < 1.0 or release_ms > 5000.0:
-        raise ValidationError("Dynamic EQ attack_ms must be in [0.1, 1000] and release_ms in [1, 5000]")
-
-    nyq = buf.sample_rate * 0.5
-    is_shelf = filter_type in {"lowshelf", "highshelf"}
-    sos_max = _rbj_biquad_sos(frequency_hz, buf.sample_rate, range_db, q_eff, filter_type)
-    # Zero-phase half-gain shelf (|H_half|^2) guarantees real, monotonic response with zero phase-cancellation inversion at any partial activation
-    sos_shelf_half = _rbj_biquad_sos(frequency_hz, buf.sample_rate, range_db * 0.5, q_eff, filter_type) if is_shelf else None
-
-    # Determine detector band with guaranteed valid critical frequencies 0 < Wn < 1
-    if (detect_low_hz is None) != (detect_high_hz is None):
-        raise ValidationError("Specify both detect_low_hz and detect_high_hz, or omit both")
-    if detect_low_hz is not None and detect_high_hz is not None:
-        d_lo = _require_finite_num("dynamic_eq detect_low_hz", detect_low_hz)
-        d_hi = _require_finite_num("dynamic_eq detect_high_hz", detect_high_hz)
-        if not (5.0 <= d_lo < d_hi < nyq * 0.97):
-            raise ValidationError(f"Invalid detector band [{d_lo}, {d_hi}] Hz for sample_rate={buf.sample_rate}")
-        sos_det = signal.butter(2, [d_lo / nyq, d_hi / nyq], btype="bandpass", output="sos")
-    elif filter_type == "lowshelf":
-        if not (10.0 <= frequency_hz < nyq * 0.92):
-            raise ValidationError(
-                f"Dynamic EQ lowshelf frequency_hz must be in [10.0, {nyq * 0.92:.1f}) without explicit detector band, got {frequency_hz}"
-            )
-        d_lo = 0.0
-        d_hi = min(max(frequency_hz * 1.25, frequency_hz + 5.0), nyq * 0.96)
-        sos_det = signal.butter(2, d_hi / nyq, btype="lowpass", output="sos")
-    elif filter_type == "highshelf":
-        if not (20.0 <= frequency_hz < nyq * 0.95):
-            raise ValidationError(
-                f"Dynamic EQ highshelf frequency_hz must be in [20.0, {nyq * 0.95:.1f}) without explicit detector band, got {frequency_hz}"
-            )
-        d_lo = max(min(frequency_hz * 0.8, frequency_hz - 5.0), 10.0)
-        d_hi = nyq
-        sos_det = signal.butter(2, d_lo / nyq, btype="highpass", output="sos")
-    else:
-        if not (15.0 <= frequency_hz <= nyq * 0.94):
-            raise ValidationError(
-                f"Dynamic EQ peaking frequency_hz must be in [15.0, {nyq * 0.94:.1f}] without explicit detector band, got {frequency_hz}"
-            )
-        half_bw = frequency_hz / (2.0 * max(q_eff, 0.25))
-        d_lo = max(5.0, min(frequency_hz - half_bw, frequency_hz * 0.92))
-        d_hi = min(nyq * 0.97, max(frequency_hz + half_bw, frequency_hz * 1.08))
-        if not (0.0 < d_lo < frequency_hz < d_hi < nyq * 0.98):
-            raise ValidationError(
-                f"Could not construct valid default detector band around {frequency_hz} Hz (sample_rate={buf.sample_rate}); "
-                "specify detect_low_hz and detect_high_hz explicitly"
-            )
-        sos_det = signal.butter(2, [d_lo / nyq, d_hi / nyq], btype="bandpass", output="sos")
+    spec = _prepare_dynamic_eq_spec(
+        buf.sample_rate,
+        frequency_hz=frequency_hz,
+        q=q,
+        threshold_db=threshold_db,
+        ratio=ratio,
+        range_db=range_db,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+        filter_type=filter_type,
+        detect_low_hz=detect_low_hz,
+        detect_high_hz=detect_high_hz,
+        label="dynamic_eq",
+    )
+    if not np.all(np.isfinite(buf.samples)):
+        raise ValidationError("dynamic_eq input must contain only finite samples")
 
     telemetry: dict[str, float] = {"max_gain_change_db": 0.0, "active_ratio": 0.0}
-    g_max_lin = db_to_linear(range_db)
-    denom_lin = g_max_lin - 1.0
 
     def _process(x64: np.ndarray) -> np.ndarray:
-        if x64.shape[0] == 0:
-            return x64.copy()
-        det_sig = signal.sosfiltfilt(sos_det, x64, axis=0) if x64.shape[0] > 30 else signal.sosfilt(sos_det, x64, axis=0)
-        det = np.max(np.abs(det_sig), axis=1)
-        env = _envelope_follower(det, buf.sample_rate, attack_ms, release_ms)
-        env_db = 20.0 * np.log10(np.maximum(env, 1e-12))
-        over_db = np.maximum(env_db - threshold_db, 0.0)
-        mag_db = np.minimum(over_db * (1.0 - 1.0 / float(ratio)), abs(range_db))
-        signed_db = -mag_db if range_db < 0.0 else mag_db
-
-        telemetry["max_gain_change_db"] = float(np.max(mag_db)) if mag_db.size else 0.0
-        telemetry["active_ratio"] = float(np.mean(mag_db > 0.05)) if mag_db.size else 0.0
-        if telemetry["max_gain_change_db"] <= 1e-6:
-            return x64.copy()
-
-        target_lin = np.power(10.0, signed_db / 20.0)
-        w = np.clip((target_lin - 1.0) / denom_lin, 0.0, 1.0)[:, np.newaxis]
-        if is_shelf and sos_shelf_half is not None:
-            if x64.shape[0] > 12:
-                y_max = signal.sosfiltfilt(sos_shelf_half, x64, axis=0)
-                return x64 + w * (y_max - x64)
-            # Exact zero-phase real shelf magnitude with scalar weight on ultra-short (<=12 frame) buffers -> Parseval-exact monotonicity
-            freqs_s = np.fft.rfftfreq(x64.shape[0], d=1.0 / float(buf.sample_rate))
-            _, h_s = signal.sosfreqz(sos_max, worN=freqs_s, fs=buf.sample_rate)
-            w_scalar = float(np.mean(w))
-            h_eff = (1.0 + w_scalar * (np.abs(h_s) - 1.0))[:, np.newaxis]
-            return np.fft.irfft(np.fft.rfft(x64, axis=0) * h_eff, n=x64.shape[0], axis=0)
-        y_max = signal.sosfilt(sos_max, x64, axis=0)
-        return x64 + w * (y_max - x64)
+        w, max_gc, act_r = _compute_dynamic_eq_weights(x64, spec)
+        telemetry["max_gain_change_db"] = max_gc
+        telemetry["active_ratio"] = act_r
+        return _apply_dynamic_eq_with_weights(x64, w, max_gc, spec)
 
     out = _apply_on_channels(buf, channels, _process).astype(np.float32)
     max_change = round(telemetry["max_gain_change_db"], 4)
-    q_reported = (math.floor(float(q_eff) * 1e6) / 1e6) if is_shelf else round(float(q_eff), 6)
     return AudioBuffer(samples=out, sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
-        "frequency_hz": float(frequency_hz),
-        "q": q_reported,
-        "filter_type": filter_type,
-        "threshold_db": float(threshold_db),
-        "ratio": float(ratio),
-        "range_db": float(range_db),
-        "attack_ms": float(attack_ms),
-        "release_ms": float(release_ms),
-        "detect_band_hz": [round(float(d_lo), 2), round(float(d_hi), 2)],
+        "frequency_hz": spec["frequency_hz"],
+        "q": spec["q_reported"],
+        "filter_type": spec["filter_type"],
+        "threshold_db": spec["threshold_db"],
+        "ratio": spec["ratio"],
+        "range_db": spec["range_db"],
+        "attack_ms": spec["attack_ms"],
+        "release_ms": spec["release_ms"],
+        "detect_band_hz": [round(spec["d_lo"], 2), round(spec["d_hi"], 2)],
         "channels": str(channels).lower(),
         "max_applied_gain_change_db": max_change,
         "triggered": bool(max_change > 0.01),
         "active_ratio": round(telemetry["active_ratio"], 4),
     }
+
+
+def apply_sidechain_dynamic_eq_array(
+    target_arr: np.ndarray,
+    sidechain_arr: np.ndarray,
+    sample_rate: int,
+    *,
+    frequency_hz: float,
+    q: float | None = None,
+    threshold_db: float = -30.0,
+    ratio: float = 4.0,
+    range_db: float = -4.0,
+    attack_ms: float = 15.0,
+    release_ms: float = 120.0,
+    filter_type: str = "peaking",
+    detect_low_hz: float | None = None,
+    detect_high_hz: float | None = None,
+    channels: str = "both",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """External sidechain dynamic EQ operating in float64 on (frames, ch) or 1D (frames,) arrays."""
+    spec = _prepare_dynamic_eq_spec(
+        sample_rate,
+        frequency_hz=frequency_hz,
+        q=q,
+        threshold_db=threshold_db,
+        ratio=ratio,
+        range_db=range_db,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+        filter_type=filter_type,
+        detect_low_hz=detect_low_hz,
+        detect_high_hz=detect_high_hz,
+        label="sidechain_dynamic_eq",
+    )
+    sel = str(channels).lower()
+    if sel not in VALID_CHANNEL_SELECTORS:
+        raise ValidationError(f"channels must be one of {list(VALID_CHANNEL_SELECTORS)}, got {channels!r}")
+
+    tgt = np.asarray(target_arr, dtype=np.float64)
+    sc = np.asarray(sidechain_arr, dtype=np.float64)
+    if tgt.ndim not in (1, 2) or sc.ndim not in (1, 2):
+        raise ValidationError(
+            f"sidechain_dynamic_eq expects 1D or 2D arrays, got target {tgt.shape} and sidechain {sc.shape}"
+        )
+    was_1d = tgt.ndim == 1
+    tgt_2d = tgt[:, np.newaxis] if was_1d else tgt
+    sc_2d = sc[:, np.newaxis] if sc.ndim == 1 else sc
+    if sel != "both" and tgt_2d.shape[1] != 2:
+        raise ValidationError(f"Channel selector {sel!r} requires 2-channel stereo target audio (got {tgt_2d.shape[1]}ch)")
+    if not (np.all(np.isfinite(tgt_2d)) and np.all(np.isfinite(sc_2d))):
+        raise ValidationError("sidechain_dynamic_eq inputs must contain only finite samples")
+
+    n = tgt_2d.shape[0]
+    if n == 0 or sc_2d.shape[0] == 0:
+        return tgt.copy(), {
+            "frequency_hz": spec["frequency_hz"],
+            "q": spec["q_reported"],
+            "filter_type": spec["filter_type"],
+            "threshold_db": spec["threshold_db"],
+            "ratio": spec["ratio"],
+            "range_db": spec["range_db"],
+            "attack_ms": spec["attack_ms"],
+            "release_ms": spec["release_ms"],
+            "detect_band_hz": [round(spec["d_lo"], 2), round(spec["d_hi"], 2)],
+            "channels": sel,
+            "max_applied_gain_change_db": 0.0,
+            "triggered": False,
+            "active_ratio": 0.0,
+        }
+
+    # Align sidechain length to target track length (zero-pad if sidechain ends earlier)
+    m = min(n, sc_2d.shape[0])
+    sc_aligned = np.zeros((n, sc_2d.shape[1]), dtype=np.float64)
+    sc_aligned[:m] = sc_2d[:m]
+
+    w, max_gc, act_r = _compute_dynamic_eq_weights(sc_aligned, spec)
+    if max_gc <= 1e-6:
+        out_2d = tgt_2d.copy()
+    else:
+        def _apply_sel(x64: np.ndarray) -> np.ndarray:
+            return _apply_dynamic_eq_with_weights(x64, w, max_gc, spec)
+
+        if sel == "both":
+            out_2d = _apply_sel(tgt_2d)
+        elif sel == "left":
+            out_2d = tgt_2d.copy()
+            out_2d[:, 0:1] = _apply_sel(tgt_2d[:, 0:1])
+        elif sel == "right":
+            out_2d = tgt_2d.copy()
+            out_2d[:, 1:2] = _apply_sel(tgt_2d[:, 1:2])
+        else:
+            inv_sqrt2 = 1.0 / math.sqrt(2.0)
+            mid = (tgt_2d[:, 0:1] + tgt_2d[:, 1:2]) * inv_sqrt2
+            side = (tgt_2d[:, 0:1] - tgt_2d[:, 1:2]) * inv_sqrt2
+            if sel == "mid":
+                mid = _apply_sel(mid)
+            else:
+                side = _apply_sel(side)
+            out_2d = np.concatenate([(mid + side) * inv_sqrt2, (mid - side) * inv_sqrt2], axis=1)
+
+    max_change = round(max_gc, 4)
+    out = out_2d[:, 0] if was_1d else out_2d
+    return out, {
+        "frequency_hz": spec["frequency_hz"],
+        "q": spec["q_reported"],
+        "filter_type": spec["filter_type"],
+        "threshold_db": spec["threshold_db"],
+        "ratio": spec["ratio"],
+        "range_db": spec["range_db"],
+        "attack_ms": spec["attack_ms"],
+        "release_ms": spec["release_ms"],
+        "detect_band_hz": [round(spec["d_lo"], 2), round(spec["d_hi"], 2)],
+        "channels": sel,
+        "max_applied_gain_change_db": max_change,
+        "triggered": bool(max_change > 0.01),
+        "active_ratio": round(act_r, 4),
+    }
+
+
+def sidechain_dynamic_eq(
+    buf: AudioBuffer,
+    sidechain_buf: AudioBuffer,
+    *,
+    frequency_hz: float,
+    q: float | None = None,
+    threshold_db: float = -30.0,
+    ratio: float = 4.0,
+    range_db: float = -4.0,
+    attack_ms: float = 15.0,
+    release_ms: float = 120.0,
+    filter_type: str = "peaking",
+    detect_low_hz: float | None = None,
+    detect_high_hz: float | None = None,
+    channels: str = "both",
+) -> tuple[AudioBuffer, dict[str, Any]]:
+    """External sidechain dynamic EQ on AudioBuffer target keyed by AudioBuffer sidechain."""
+    if buf.sample_rate != sidechain_buf.sample_rate:
+        raise ValidationError(
+            f"Sample rate mismatch for sidechain_dynamic_eq: target {buf.sample_rate} Hz != sidechain {sidechain_buf.sample_rate} Hz"
+        )
+    out64, meta = apply_sidechain_dynamic_eq_array(
+        buf.samples.astype(np.float64),
+        sidechain_buf.samples.astype(np.float64),
+        buf.sample_rate,
+        frequency_hz=frequency_hz,
+        q=q,
+        threshold_db=threshold_db,
+        ratio=ratio,
+        range_db=range_db,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+        filter_type=filter_type,
+        detect_low_hz=detect_low_hz,
+        detect_high_hz=detect_high_hz,
+        channels=channels,
+    )
+    return AudioBuffer(samples=out64.astype(np.float32), sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), meta
+
+
+VALID_AUTOMATED_FILTER_PARAMS = ("highshelf_gain_db", "lowshelf_gain_db", "lowpass_hz", "highpass_hz")
+
+
+def apply_automated_filter_array(
+    x64: np.ndarray,
+    sample_rate: int,
+    param: str,
+    curve_values: np.ndarray,
+    *,
+    frequency_hz: float | None = None,
+    q: float | None = None,
+    order: int = 2,
+    channels: str = "both",
+    hop_ms: float = 10.0,
+) -> np.ndarray:
+    """Apply a time-varying filter parameter curve in float64 using unconditionally stable overlapping static-SOS crossfades."""
+    if param not in VALID_AUTOMATED_FILTER_PARAMS:
+        raise ValidationError(
+            f"Unsupported automated filter param {param!r}; expected one of {list(VALID_AUTOMATED_FILTER_PARAMS)}"
+        )
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise ValidationError(f"sample_rate must be a positive integer, got {sample_rate!r}")
+    sel = str(channels).lower()
+    if sel not in VALID_CHANNEL_SELECTORS:
+        raise ValidationError(f"channels must be one of {list(VALID_CHANNEL_SELECTORS)}, got {channels!r}")
+    hop_ms = _require_finite_num("hop_ms", hop_ms)
+    if hop_ms <= 0.0:
+        raise ValidationError(f"hop_ms must be > 0, got {hop_ms}")
+
+    arr = np.asarray(x64, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValidationError(f"apply_automated_filter_array expects 2D (frames, ch) array, got {arr.shape}")
+    if sel != "both" and arr.shape[1] != 2:
+        raise ValidationError(f"Channel selector {sel!r} requires 2-channel stereo audio (got {arr.shape[1]}ch)")
+    n = arr.shape[0]
+    vals = np.asarray(curve_values, dtype=np.float64)
+    if vals.ndim != 1 or vals.shape[0] != n:
+        raise ValidationError(f"curve_values must be 1D with length {n}, got {vals.shape}")
+    if not (np.all(np.isfinite(arr)) and np.all(np.isfinite(vals))):
+        raise ValidationError("apply_automated_filter_array inputs and curve_values must be finite")
+
+    nyq = sample_rate * 0.5
+    if param in {"highshelf_gain_db", "lowshelf_gain_db"}:
+        if frequency_hz is None:
+            raise ValidationError(f"Automated {param} requires 'frequency_hz'")
+        freq_val = _require_finite_num("frequency_hz", frequency_hz)
+        if not (1.0 < freq_val < nyq * 0.98):
+            raise ValidationError(f"Automated {param} frequency_hz must be in (1.0, {nyq * 0.98:.1f}), got {freq_val}")
+        q_val = SHELF_MAX_Q if q is None else _require_finite_num("q", q)
+        if not (0.1 <= q_val <= SHELF_MAX_Q):
+            raise ValidationError(f"Automated {param} q must be in [0.1, {SHELF_MAX_Q:.6f}], got {q_val}")
+        if n > 0 and float(np.max(np.abs(vals))) > 24.0:
+            raise ValidationError(f"Automated {param} gain values must stay within [-24.0, 24.0] dB")
+        ftype = "highshelf" if param == "highshelf_gain_db" else "lowshelf"
+
+        def _make_sos(v: float) -> np.ndarray:
+            return _rbj_biquad_sos(freq_val, sample_rate, v, q_val, ftype)
+    else:
+        ord_val = _require_strict_int("order", order)
+        if not (1 <= ord_val <= 6):
+            raise ValidationError(f"Automated {param} order must be an integer in [1, 6], got {ord_val}")
+        lo_bound = 10.0 if param == "lowpass_hz" else 0.5
+        if n > 0 and (float(np.min(vals)) <= lo_bound or float(np.max(vals)) >= nyq * 0.99):
+            raise ValidationError(
+                f"Automated {param} cutoff values must stay in ({lo_bound}, {nyq * 0.99:.1f}) Hz"
+            )
+        btype = "lowpass" if param == "lowpass_hz" else "highpass"
+
+        def _make_sos(v: float) -> np.ndarray:
+            return signal.butter(ord_val, v / nyq, btype=btype, output="sos")
+
+    if n == 0:
+        return arr.copy()
+
+    hop_ms_f = require_finite_num("hop_ms", hop_ms)
+    if hop_ms_f <= 0.0:
+        raise ValidationError(f"hop_ms must be > 0, got {hop_ms_f}")
+    max_hop = max(n // 2, 1)
+    max_hop_ms = (max_hop * 1000.0) / float(sample_rate)
+    hop_global = max_hop if hop_ms_f >= max_hop_ms else max(1, min(int(round(hop_ms_f * sample_rate / 1000.0)), max_hop))
+
+    def _build_adaptive_knots() -> tuple[list[int], list[float]]:
+        """Error-bounded hybrid knot selection guaranteeing |u - interp(u)| <= step_tol everywhere."""
+        if n <= 1:
+            return [0, n], [float(vals[0]), float(vals[0])]
+        is_freq = param in {"lowpass_hz", "highpass_hz"}
+        u = np.log(vals) if is_freq else vals
+        step_tol = 0.015 if is_freq else 0.15  # ~1.5% cutoff change or 0.15 dB shelf gain change
+
+        du = np.diff(u)
+        # Mandatory boundaries: endpoints + abrupt jumps + regime changes when sparse
+        jump_idx = np.flatnonzero(np.abs(du) >= step_tol)
+        sgn = np.where(du > 1e-12, 1, np.where(du < -1e-12, -1, 0))
+        regime_changes = np.flatnonzero(sgn[1:] != sgn[:-1]) + 1 if sgn.size >= 2 else np.empty(0, dtype=np.int64)
+
+        mandatory: set[int] = {0, n - 1}
+        for ji in jump_idx:
+            mandatory.add(int(ji))
+            mandatory.add(int(ji) + 1)
+        # Unconditionally lock EVERY flat-plateau boundary (entry/exit of constant runs where du == 0),
+        # independent of how many non-flat direction oscillations occur elsewhere in the curve.
+        is_flat = sgn == 0
+        if is_flat.size >= 2:
+            for fe in np.flatnonzero(is_flat[1:] != is_flat[:-1]) + 1:
+                mandatory.add(int(fe))
+        if regime_changes.size <= 4096:
+            for ri in regime_changes:
+                mandatory.add(int(ri))
+
+        knots = sorted(mandatory)
+        # Exact stack-based Douglas-Peucker refinement: ZERO silent exit or knot-budget drop!
+        # Guarantees |u[i] - interp(knots)[i]| <= step_tol at EVERY single sample i in [0, n),
+        # while snapping both ends of any flat-bottom / flat-top plateau.
+        kept: set[int] = set(knots)
+        stack: list[tuple[int, int]] = [(knots[j], knots[j + 1]) for j in range(len(knots) - 1)]
+        while stack:
+            a, b = stack.pop()
+            if b - a <= 1:
+                continue
+            ua = float(u[a])
+            ub = float(u[b])
+            span = b - a
+            t_seg = np.arange(1, span, dtype=np.float64) / float(span)
+            chord = ua + t_seg * (ub - ua)
+            err_seg = np.abs(u[a + 1 : b] - chord)
+            rel_i = int(np.argmax(err_seg))
+            if float(err_seg[rel_i]) <= step_tol:
+                continue
+            p_star = a + 1 + rel_i
+            u_p = float(u[p_star])
+            p_lo = p_star
+            while p_lo > a + 1 and abs(float(u[p_lo - 1]) - u_p) <= 1e-12:
+                p_lo -= 1
+            p_hi = p_star
+            while p_hi < b - 1 and abs(float(u[p_hi + 1]) - u_p) <= 1e-12:
+                p_hi += 1
+            kept.add(p_lo)
+            kept.add(p_hi)
+            if p_lo > a + 1:
+                stack.append((a, p_lo))
+            if b > p_hi + 1:
+                stack.append((p_hi, b))
+
+        knots_out = sorted(kept)
+        if knots_out[-1] < n:
+            knots_out.append(n)
+        kvals_out = [float(vals[min(pos, n - 1)]) for pos in knots_out]
+        return knots_out, kvals_out
+
+    def _filter_osfc(sub: np.ndarray) -> np.ndarray:
+        if float(np.max(vals) - np.min(vals)) <= 1e-9:
+            return signal.sosfilt(_make_sos(float(vals[0])), sub, axis=0)
+
+        knots, kvals = _build_adaptive_knots()
+        hop = hop_global
+        n_knots = len(knots)
+        # Allow deep pole-settling preroll driven strictly by actual pole radius (never starved by knot count or high SR)
+        max_preroll_cap = min(n, max(64, int(round(30.0 * sample_rate))))
+
+        out = np.zeros_like(sub, dtype=np.float64)
+        for k in range(n_knots):
+            span_start = knots[k - 1] if k > 0 else 0
+            span_end = knots[k + 1] if k < n_knots - 1 else n
+            if span_end <= span_start:
+                continue
+            sos_k = _make_sos(kvals[k])
+            settle_k = _sos_settling_frames(sos_k, target_decay=1e-7, min_frames=64, max_frames=max_preroll_cap)
+            preroll = min(span_start, settle_k)
+            seg_out = signal.sosfilt(sos_k, sub[span_start - preroll : span_end], axis=0)[preroll:]
+            # Left overlap [knots[k-1], knots[k]) ramps IN from 0 -> 1
+            if k > 0:
+                l_start = knots[k - 1]
+                l_end = knots[k]
+                l_len = l_end - l_start
+                if l_len > 0:
+                    t_l = np.linspace(0.0, 1.0, l_len, endpoint=False, dtype=np.float64)
+                    w_in = (0.5 * (1.0 - np.cos(math.pi * t_l)))[:, np.newaxis]
+                    out[l_start:l_end] += seg_out[:l_len] * w_in
+            # Right overlap [knots[k], knots[k+1]) ramps OUT from 1 -> 0
+            if k < n_knots - 1:
+                r_start = knots[k]
+                r_end = knots[k + 1]
+                r_len = r_end - r_start
+                if r_len > 0:
+                    off = r_start - span_start
+                    t_r = np.linspace(0.0, 1.0, r_len, endpoint=False, dtype=np.float64)
+                    w_out = (1.0 - 0.5 * (1.0 - np.cos(math.pi * t_r)))[:, np.newaxis]
+                    out[r_start:r_end] += seg_out[off : off + r_len] * w_out
+        return out
+
+    if sel == "both":
+        return _filter_osfc(arr)
+    if sel == "left":
+        out_arr = arr.copy()
+        out_arr[:, 0:1] = _filter_osfc(arr[:, 0:1])
+        return out_arr
+    if sel == "right":
+        out_arr = arr.copy()
+        out_arr[:, 1:2] = _filter_osfc(arr[:, 1:2])
+        return out_arr
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    mid = (arr[:, 0:1] + arr[:, 1:2]) * inv_sqrt2
+    side = (arr[:, 0:1] - arr[:, 1:2]) * inv_sqrt2
+    if sel == "mid":
+        mid = _filter_osfc(mid)
+    else:
+        side = _filter_osfc(side)
+    return np.concatenate([(mid + side) * inv_sqrt2, (mid - side) * inv_sqrt2], axis=1)
 
 
 def extract_spectral_fingerprint(
@@ -486,6 +965,33 @@ def extract_spectral_fingerprint(
     }
 
 
+def validate_spectral_fingerprint(fp: Any) -> tuple[int, np.ndarray, np.ndarray]:
+    """Strictly validate nested spectral fingerprint fields (rejecting bool, np.bool_, NaN/Inf, huge ints)."""
+    if not isinstance(fp, dict):
+        raise ValidationError("reference_fingerprint must be a JSON object")
+    bpo_raw = fp["bands_per_octave"] if "bands_per_octave" in fp else 3
+    bpo = require_strict_int("reference_fingerprint.bands_per_octave", bpo_raw)
+    if not (1 <= bpo <= 24):
+        raise ValidationError(f"reference_fingerprint.bands_per_octave must be in [1, 24], got {bpo}")
+    raw_freqs = fp.get("center_frequencies_hz")
+    raw_rel = fp.get("relative_db")
+    if not isinstance(raw_freqs, (list, tuple, np.ndarray)) or not isinstance(raw_rel, (list, tuple, np.ndarray)):
+        raise ValidationError("reference_fingerprint requires list/array 'center_frequencies_hz' and 'relative_db'")
+    if isinstance(raw_freqs, np.ndarray) and raw_freqs.ndim != 1:
+        raise ValidationError("reference_fingerprint.center_frequencies_hz must be 1D")
+    if isinstance(raw_rel, np.ndarray) and raw_rel.ndim != 1:
+        raise ValidationError("reference_fingerprint.relative_db must be 1D")
+    freqs_list = [require_finite_num(f"reference_fingerprint.center_frequencies_hz[{i}]", v) for i, v in enumerate(raw_freqs)]
+    rel_list = [require_finite_num(f"reference_fingerprint.relative_db[{i}]", v) for i, v in enumerate(raw_rel)]
+    if len(freqs_list) < 2 or len(freqs_list) != len(rel_list):
+        raise ValidationError("reference_fingerprint center_frequencies_hz and relative_db must have equal length >= 2")
+    ref_freqs = np.asarray(freqs_list, dtype=np.float64)
+    ref_rel = np.asarray(rel_list, dtype=np.float64)
+    if float(np.min(ref_freqs)) <= 0.0:
+        raise ValidationError("reference_fingerprint.center_frequencies_hz values must be > 0 Hz")
+    return bpo, ref_freqs, ref_rel
+
+
 def apply_match_eq(
     buf: AudioBuffer,
     reference_fingerprint: dict[str, Any],
@@ -500,6 +1006,7 @@ def apply_match_eq(
 
     Applies the identical symmetric FIR filter to all channels to preserve binaural ILD/ITD.
     """
+    bpo, ref_freqs, ref_rel = validate_spectral_fingerprint(reference_fingerprint)
     strength = require_finite_num("match_eq strength", strength)
     max_gain_db = require_finite_num("match_eq max_gain_db", max_gain_db)
     min_freq_hz = require_finite_num("match_eq min_freq_hz", min_freq_hz)
@@ -516,10 +1023,8 @@ def apply_match_eq(
 
     src_fp = extract_spectral_fingerprint(
         buf,
-        bands_per_octave=int(reference_fingerprint.get("bands_per_octave", 3)),
+        bands_per_octave=bpo,
     )
-    ref_freqs = np.asarray(reference_fingerprint["center_frequencies_hz"], dtype=np.float64)
-    ref_rel = np.asarray(reference_fingerprint["relative_db"], dtype=np.float64)
     src_freqs = np.asarray(src_fp["center_frequencies_hz"], dtype=np.float64)
     src_rel = np.asarray(src_fp["relative_db"], dtype=np.float64)
 

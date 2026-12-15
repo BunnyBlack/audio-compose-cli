@@ -383,6 +383,7 @@ def inspect_audio_streaming(
     tp_tracker = _StreamingTruePeak(pad=64)
     welch_tracker: _StreamingWelchPSD | None = None
     cov_tracker = _ChanStereoCov()
+    sum_sq_mono = 0.0
 
     # Windowed silence & stereo ILD accumulators (exact chunk-size invariance via carry buffer)
     win_frames = 0
@@ -444,6 +445,8 @@ def inspect_audio_streaming(
         clipped += int(np.count_nonzero(abs_x >= 1.0 - 1e-7))
         if ch == 2:
             cov_tracker.push(clean[:, 0], clean[:, 1])
+            mono_blk = 0.5 * (clean[:, 0] + clean[:, 1])
+            sum_sq_mono += float(np.sum(mono_blk * mono_blk))
 
         tp_tracker.push(clean)
         assert welch_tracker is not None
@@ -529,10 +532,18 @@ def inspect_audio_streaming(
             lo_idx = int(np.searchsorted(csum, lo_rank))
             hi_idx = int(np.searchsorted(csum, hi_rank))
             ild_med = round(0.5 * ((lo_idx * 0.1 - 120.0) + (hi_idx * 0.1 - 120.0)), 4)
+        p_stereo_all = 0.5 * (rl_all * rl_all + rr_all * rr_all)
+        mono_folddown_loss_db: float | None = None
+        if p_stereo_all > 1e-18:
+            p_mono_all = sum_sq_mono / float(seen_frames)
+            mono_folddown_loss_db = round(
+                min(max(0.0, -10.0 * math.log10(max(p_mono_all / p_stereo_all, 1e-6))), 60.0), 4
+            )
         stereo_info = {
             "ild_db": round(ild_overall, 4) if ild_overall is not None else None,
             "ild_convention": "positive_left_louder",
             "correlation": corr_val,
+            "mono_folddown_loss_db": mono_folddown_loss_db,
             "window_ms": float(window_ms),
             "active_windows": active_win_count,
             "windowed_ild_median_db": ild_med,

@@ -8,7 +8,111 @@ from typing import Any
 import numpy as np
 
 from .analysis import detect_active_segments
-from .model import AudioBuffer, ValidationError, db_to_linear, sec_to_frames
+from .model import AudioBuffer, EPS, ValidationError, db_to_linear, require_finite_num, require_strict_int, sec_to_frames
+
+VALID_FADE_CURVES = ("equal_power", "linear", "cosine")
+VALID_CROSSFADE_CURVES = ("equal_power", "linear", "cosine", "adaptive")
+
+
+def _overlap_correlation(tail: np.ndarray, head: np.ndarray) -> tuple[float | None, list[float | None]]:
+    """Compute energy-weighted correlation (with uncentered DC fallback) and per-channel correlations."""
+    if tail.shape != head.shape or tail.shape[0] < 2:
+        return None, [None] * (tail.shape[1] if tail.ndim == 2 else 1)
+
+    def _pair_corr(a: np.ndarray, b: np.ndarray) -> float | None:
+        a_c = a - np.mean(a, axis=0, keepdims=True)
+        b_c = b - np.mean(b, axis=0, keepdims=True)
+        den_c = math.sqrt(float(np.sum(a_c * a_c) * np.sum(b_c * b_c)))
+        if den_c > EPS:
+            return max(-1.0, min(1.0, float(np.sum(a_c * b_c) / den_c)))
+        # Constant / DC fallback: uncentered cosine similarity avoids treating identical DC as uncorrelated
+        den_u = math.sqrt(float(np.sum(a * a) * np.sum(b * b)))
+        if den_u > EPS:
+            return max(-1.0, min(1.0, float(np.sum(a * b) / den_u)))
+        return None
+
+    overall = _pair_corr(tail, head)
+    per_ch = [_pair_corr(tail[:, c : c + 1], head[:, c : c + 1]) for c in range(tail.shape[1])]
+    return overall, per_ch
+
+
+def crossfade_overlap(
+    tail: np.ndarray,
+    head: np.ndarray,
+    curve: str = "adaptive",
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Blend two float64 (ov, ch) overlap arrays using equal_power, linear, cosine, or correlation-adaptive curve.
+
+    In 'adaptive' mode, weights satisfy w_out^2 + w_in^2 + 2 * r_eff * w_out * w_in == 1 identically
+    for r_eff = clamp(r, 0, 1), smoothly spanning constant-power (r <= 0) to constant-amplitude (r == 1)
+    with bounded gains in [0, 1] and an explicit anti_phase_warning when overall or any channel r < -0.25.
+    """
+    if tail.shape != head.shape or tail.ndim != 2:
+        raise ValidationError(f"crossfade_overlap requires matching 2D arrays, got {tail.shape} vs {head.shape}")
+    ov = tail.shape[0]
+    if curve not in VALID_CROSSFADE_CURVES:
+        raise ValidationError(
+            f"Unknown crossfade curve: {curve!r}; expected one of {list(VALID_CROSSFADE_CURVES)}"
+        )
+    if ov == 0:
+        return np.empty_like(tail, dtype=np.float64), {
+            "curve": curve,
+            "overlap_frames": 0,
+            "correlation": None,
+            "correlation_per_channel": [None] * tail.shape[1],
+            "effective_r": None,
+            "anti_phase_warning": False,
+        }
+
+    corr, per_ch_corr = _overlap_correlation(tail, head)
+    anti_phase = bool(
+        (corr is not None and corr < -0.25)
+        or any(c is not None and c < -0.25 for c in per_ch_corr)
+    )
+    per_ch_rounded = [round(c, 4) if c is not None else None for c in per_ch_corr]
+
+    if ov == 1:
+        w = (1.0 / math.sqrt(2.0)) if curve == "equal_power" else 0.5
+        blended = tail * w + head * w
+        return blended, {
+            "curve": curve,
+            "overlap_frames": 1,
+            "correlation": round(corr, 4) if corr is not None else None,
+            "correlation_per_channel": per_ch_rounded,
+            "effective_r": 0.0 if curve == "adaptive" else None,
+            "anti_phase_warning": anti_phase,
+        }
+
+    if curve == "adaptive":
+        r_eff = max(0.0, min(1.0, corr)) if corr is not None else 0.0
+        t = np.linspace(0.0, 1.0, ov, dtype=np.float64)
+        s = 0.5 * (1.0 - np.cos(math.pi * t))
+        u_out = 1.0 - s
+        u_in = s
+        denom = np.sqrt(np.maximum(u_out * u_out + u_in * u_in + 2.0 * r_eff * u_out * u_in, EPS))
+        w_out = u_out / denom
+        w_in = u_in / denom
+        blended = tail * w_out[:, np.newaxis] + head * w_in[:, np.newaxis]
+        return blended, {
+            "curve": "adaptive",
+            "overlap_frames": ov,
+            "correlation": round(corr, 4) if corr is not None else None,
+            "correlation_per_channel": per_ch_rounded,
+            "effective_r": round(r_eff, 4),
+            "anti_phase_warning": anti_phase,
+        }
+
+    fade_out = _fade_curve(ov, curve, fade_in=False)[:, np.newaxis]
+    fade_in = _fade_curve(ov, curve, fade_in=True)[:, np.newaxis]
+    blended = tail * fade_out + head * fade_in
+    return blended, {
+        "curve": curve,
+        "overlap_frames": ov,
+        "correlation": round(corr, 4) if corr is not None else None,
+        "correlation_per_channel": per_ch_rounded,
+        "effective_r": None,
+        "anti_phase_warning": anti_phase,
+    }
 
 
 def _fade_curve(length: int, curve: str, *, fade_in: bool) -> np.ndarray:
@@ -193,12 +297,12 @@ def apply_gain(
     fade_ms: float = 0.0,
 ) -> tuple[AudioBuffer, dict[str, Any]]:
     """Apply linear gain globally or strictly inside [start_s, end_s) with optional smooth boundary ramp."""
-    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
-        raise ValidationError(f"gain_db must be finite, got {gain_db!r}")
-    if isinstance(fade_ms, bool) or not math.isfinite(float(fade_ms)) or float(fade_ms) < 0.0:
+    gain_db = require_finite_num("gain_db", gain_db)
+    fade_ms = require_finite_num("fade_ms", fade_ms)
+    if not (-200.0 <= gain_db <= 120.0):
+        raise ValidationError(f"gain_db must be in [-200.0, 120.0], got {gain_db}")
+    if fade_ms < 0.0:
         raise ValidationError(f"fade_ms must be finite and >= 0, got {fade_ms}")
-    gain_db = float(gain_db)
-    fade_ms = float(fade_ms)
     lin = db_to_linear(gain_db)
     out = buf.samples.copy()
     f0 = 0 if start_s is None else sec_to_frames(start_s, buf.sample_rate)
@@ -209,10 +313,14 @@ def apply_gain(
     has_in = f0 > 0
     has_out = f1 < buf.frames
     span_len = f1 - f0
-    fade_frames = int(round(fade_ms * buf.sample_rate / 1000.0)) if is_local and fade_ms > 0.0 else 0
-    if fade_frames > 0:
+    fade_frames = 0
+    if is_local and fade_ms > 0.0:
         max_fade = (span_len // 2) if (has_in and has_out) else span_len
-        fade_frames = min(fade_frames, max_fade)
+        max_fade_ms = (max_fade * 1000.0) / float(buf.sample_rate)
+        if fade_ms >= max_fade_ms:
+            fade_frames = max_fade
+        else:
+            fade_frames = min(int(round(fade_ms * buf.sample_rate / 1000.0)), max_fade)
     if abs(gain_db) > 0.0:
         if fade_frames > 0:
             db_env = np.full(span_len, gain_db, dtype=np.float64)
@@ -225,9 +333,12 @@ def apply_gain(
             if has_out:
                 db_env[-fade_frames:] = gain_db * ramp_in[::-1]
             lin_env = np.power(10.0, db_env / 20.0)[:, np.newaxis]
-            out[f0:f1] = (out[f0:f1].astype(np.float64) * lin_env).astype(np.float32)
+            scaled = out[f0:f1].astype(np.float64) * lin_env
         else:
-            out[f0:f1] = (out[f0:f1].astype(np.float64) * lin).astype(np.float32)
+            scaled = out[f0:f1].astype(np.float64) * lin
+        if not np.all(np.isfinite(scaled)) or (scaled.size and float(np.max(np.abs(scaled))) > 1e30):
+            raise ValidationError(f"apply_gain ({gain_db:+.2f} dB) overflowed finite float32 range")
+        out[f0:f1] = scaled.astype(np.float32)
     return AudioBuffer(samples=out, sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
         "gain_db": float(gain_db),
         "linear_gain": round(lin, 6),
@@ -245,9 +356,13 @@ def concat_audio(
     gap_s: float = 0.0,
     curve: str = "equal_power",
 ) -> tuple[AudioBuffer, dict[str, Any]]:
-    """Concatenate buffers with either equal-power crossfade or explicit silence gap."""
+    """Concatenate buffers with crossfade (equal_power/linear/cosine/adaptive) or explicit silence gap."""
     if not buffers:
         raise ValidationError("concat requires at least one audio buffer")
+    crossfade_s = require_finite_num("crossfade_s", crossfade_s)
+    gap_s = require_finite_num("gap_s", gap_s)
+    if curve not in VALID_CROSSFADE_CURVES:
+        raise ValidationError(f"Unknown crossfade curve: {curve!r}; expected one of {list(VALID_CROSSFADE_CURVES)}")
     sr = buffers[0].sample_rate
     ch = buffers[0].channels
     for i, b in enumerate(buffers[1:], start=1):
@@ -270,6 +385,8 @@ def concat_audio(
     placements: list[dict[str, Any]] = [
         {"index": 0, "start_frame": 0, "end_frame": buffers[0].frames, "start_s": 0.0, "end_s": round(buffers[0].duration_s, 6)}
     ]
+    seams: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
     for idx, nxt_buf in enumerate(buffers[1:], start=1):
         nxt = nxt_buf.samples.astype(np.float64)
@@ -282,11 +399,22 @@ def concat_audio(
                 start_frame = cur.shape[0]
                 cur = np.concatenate([cur, nxt], axis=0)
             else:
-                fade_out = _fade_curve(ov, curve, fade_in=False)[:, np.newaxis]
-                fade_in = _fade_curve(ov, curve, fade_in=True)[:, np.newaxis]
-                blended = cur[-ov:] * fade_out + nxt[:ov] * fade_in
+                blended, seam_meta = crossfade_overlap(cur[-ov:], nxt[:ov], curve=curve)
                 start_frame = cur.shape[0] - ov
                 cur = np.concatenate([cur[:-ov], blended, nxt[ov:]], axis=0)
+                seams.append({
+                    "boundary_index": idx - 1,
+                    "start_frame": start_frame,
+                    "end_frame": start_frame + ov,
+                    "start_s": round(start_frame / sr, 6),
+                    "end_s": round((start_frame + ov) / sr, 6),
+                    **seam_meta,
+                })
+                if seam_meta.get("anti_phase_warning"):
+                    warnings.append(
+                        f"Crossfade seam #{idx - 1} at {start_frame / sr:.3f}s has negative overlap correlation "
+                        f"({seam_meta['correlation']}); phase cancellation may occur."
+                    )
         else:
             start_frame = cur.shape[0]
             cur = np.concatenate([cur, nxt], axis=0)
@@ -304,4 +432,95 @@ def concat_audio(
         "gap_frames": gap_f,
         "curve": curve,
         "placements": placements,
+        "seams": seams,
+        "warnings": warnings,
+    }
+
+
+def loop_audio_seamless(
+    buf: AudioBuffer,
+    target_frames: int,
+    *,
+    crossfade_s: float = 0.0,
+    curve: str = "adaptive",
+) -> tuple[AudioBuffer, dict[str, Any]]:
+    """Loop or trim an AudioBuffer to exact target_frames with optional seamless loop-boundary crossfade."""
+    target_frames = require_strict_int("target_frames", target_frames)
+    crossfade_s = require_finite_num("crossfade_s", crossfade_s)
+    if target_frames <= 0:
+        raise ValidationError(f"target_frames must be positive, got {target_frames}")
+    if crossfade_s < 0.0:
+        raise ValidationError(f"crossfade_s must be non-negative, got {crossfade_s}")
+    if curve not in VALID_CROSSFADE_CURVES:
+        raise ValidationError(f"Unknown loop crossfade curve: {curve!r}; expected one of {list(VALID_CROSSFADE_CURVES)}")
+    if buf.frames <= 0:
+        raise ValidationError("Cannot loop an empty AudioBuffer")
+
+    n_src = buf.frames
+    if target_frames <= n_src:
+        return AudioBuffer(samples=buf.samples[:target_frames].copy(), sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
+            "loop_iterations": 1,
+            "loop_crossfade_frames": 0,
+            "loop_curve": curve,
+            "loop_seam": None,
+            "warnings": [],
+        }
+
+    ov = sec_to_frames(crossfade_s, buf.sample_rate)
+    if ov == 0:
+        reps = int(math.ceil(target_frames / n_src))
+        tiled = np.tile(buf.samples, (reps, 1))[:target_frames].copy()
+        return AudioBuffer(samples=tiled, sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
+            "loop_iterations": reps,
+            "loop_crossfade_frames": 0,
+            "loop_curve": curve,
+            "loop_seam": None,
+            "warnings": [],
+        }
+
+    if n_src < 2 or ov > (n_src // 2):
+        raise ValidationError(
+            f"loop_crossfade_s ({crossfade_s}s -> {ov} frames) exceeds half of source clip length ({n_src // 2} frames)"
+        )
+
+    base = buf.samples.astype(np.float64)
+    blended, seam_meta = crossfade_overlap(base[-ov:], base[:ov], curve=curve)
+    step = n_src - ov
+    body = base[ov : n_src - ov]
+    suffix = base[-ov:]
+    k_iters = int(math.ceil((target_frames - n_src) / step)) + 1
+
+    out = np.empty((target_frames, buf.channels), dtype=np.float64)
+    pos = 0
+    prefix_take = min(ov, target_frames)
+    out[:prefix_take] = base[:prefix_take]
+    pos += prefix_take
+
+    for it in range(k_iters):
+        if pos >= target_frames:
+            break
+        if body.shape[0] > 0:
+            take = min(body.shape[0], target_frames - pos)
+            out[pos : pos + take] = body[:take]
+            pos += take
+        if pos >= target_frames:
+            break
+        tail_seg = suffix if (it == k_iters - 1) else blended
+        take = min(tail_seg.shape[0], target_frames - pos)
+        out[pos : pos + take] = tail_seg[:take]
+        pos += take
+
+    warnings: list[str] = []
+    if seam_meta.get("anti_phase_warning"):
+        warnings.append(
+            f"Loop crossfade seam has negative overlap correlation ({seam_meta['correlation']}); "
+            "adjust loop in/out boundaries or loop_crossfade_s to avoid phase dip."
+        )
+
+    return AudioBuffer(samples=out.astype(np.float32), sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
+        "loop_iterations": k_iters,
+        "loop_crossfade_frames": ov,
+        "loop_curve": curve,
+        "loop_seam": seam_meta,
+        "warnings": warnings,
     }
