@@ -17,4 +17,6 @@ This repository is a **public, general-purpose `CLI + Skill`** for deterministic
 - Every CLI command emits exactly one valid JSON object on stdout (no `NaN` / `Infinity`), uses exit code `0` for success, `1` for validation/I/O/runtime error, and `2` for QA gate failure.
 - Never overwrite input files; enforce distinct output paths and atomic rollback on write/audit failure.
 - Preserve `changed_samples_outside_edit_region == 0` on local non-global float WAV edits and re-verify rendered audio from disk with SHA-256 hashes.
+- Validate numeric/boolean parameters identically at both DSP entrypoints and timeline validation: strictly reject `bool` for numeric params and non-finite (`NaN`/`Inf`) values; keep serialized default metadata values strictly within the validator's own acceptance bounds.
+- Preserve mathematical invariants on edge-length buffers: monotonic shelf `Q <= 0.707106` with Parseval-safe short-buffer (`<= 12` frames) handling in dynamic EQ, cumulative per-channel coverage guards in local click repair, and `BaseException`-safe backup retention in `file_transaction` (delete backups only after confirmed success or confirmed rollback).
 - Before committing, verify `git status` and `git diff` contain **only CLI code, Skill docs, tests, and repo metadata**—zero media files and zero downstream project references.
