@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 yaml = ["PyYAML>=6.0.2"]
+vst3 = ["pedalboard>=0.9"]
 test = ["pytest>=8.0"]
 
 [project.scripts]

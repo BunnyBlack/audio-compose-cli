@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .ffmpeg import sofalizer_convolve
 from .model import AudioBuffer, ValidationError, db_to_linear, require_finite_num, require_strict_bool
 
 
@@ -191,3 +193,29 @@ def apply_itd(buf: AudioBuffer, itd_ms: float) -> tuple[AudioBuffer, dict[str, A
         "delayed_channel": delayed_ch,
         "convention": "positive_right_delayed_source_left",
     }
+
+
+def apply_binaural_sofa(
+    buf: AudioBuffer,
+    *,
+    sofa_path: Path | str,
+    azimuth_deg: float = 0.0,
+    elevation_deg: float = 0.0,
+    radius_m: float | None = None,
+    gain_db: float = 0.0,
+    interpolate: bool = True,
+    normalize: bool = True,
+    conv_type: str = "freq",
+) -> tuple[AudioBuffer, dict[str, Any]]:
+    """Spatialize mono or stereo audio into stereo binaural output using a SOFA HRTF dataset."""
+    return sofalizer_convolve(
+        buf,
+        sofa_path=sofa_path,
+        azimuth_deg=azimuth_deg,
+        elevation_deg=elevation_deg,
+        radius_m=radius_m,
+        gain_db=gain_db,
+        interpolate=interpolate,
+        normalize=normalize,
+        conv_type=conv_type,
+    )

@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from .io import load_audio, save_audio
-from .model import AudioBuffer, ValidationError
+from .model import AudioBuffer, ValidationError, require_finite_num, require_strict_bool, sha256_file
 
 _FLOAT_PCM_CODECS = {"pcm_f32le", "pcm_f32be", "pcm_f64le", "pcm_f64be"}
 _LOSSLESS_INTEGER_CODECS = {"flac", "alac", "wavpack", "tta", "ape"}
@@ -470,3 +470,144 @@ def rubberband_transform(
             "channels_resolved": resolved_channels,
         },
     )
+
+
+_VALID_SOFALIZER_TYPES = {"freq", "time"}
+
+
+def _escape_ffmpeg_filter_value(val: str) -> str:
+    """Escape special characters in an FFmpeg filtergraph option value."""
+    out = val.replace("\\", "\\\\")
+    for ch in (":", "'", ",", ";", "[", "]"):
+        out = out.replace(ch, f"\\{ch}")
+    return out
+
+
+def sofalizer_convolve(
+    buf: AudioBuffer,
+    *,
+    sofa_path: Path | str,
+    azimuth_deg: float = 0.0,
+    elevation_deg: float = 0.0,
+    radius_m: float | None = None,
+    gain_db: float = 0.0,
+    interpolate: bool = True,
+    normalize: bool = True,
+    conv_type: str = "freq",
+) -> tuple[AudioBuffer, dict[str, Any]]:
+    """Convolve mono or stereo audio through an external SOFA HRTF file via FFmpeg sofalizer.
+
+    Always returns a 2-channel stereo AudioBuffer matching the input frame count and sample rate.
+    """
+    if buf.channels not in (1, 2):
+        raise ValidationError(f"sofalizer binaural convolution supports 1 or 2 channels (got {buf.channels})")
+    azimuth_deg = require_finite_num("azimuth_deg", azimuth_deg)
+    elevation_deg = require_finite_num("elevation_deg", elevation_deg)
+    gain_db = require_finite_num("gain_db", gain_db)
+    interpolate = require_strict_bool("interpolate", interpolate)
+    normalize = require_strict_bool("normalize", normalize)
+    if not (-360.0 <= azimuth_deg <= 360.0):
+        raise ValidationError(f"azimuth_deg must be within [-360, 360], got {azimuth_deg}")
+    if not (-90.0 <= elevation_deg <= 90.0):
+        raise ValidationError(f"elevation_deg must be within [-90, 90], got {elevation_deg}")
+    if not (-60.0 <= gain_db <= 24.0):
+        raise ValidationError(f"gain_db must be within [-60, 24], got {gain_db}")
+    if radius_m is not None:
+        radius_m = require_finite_num("radius_m", radius_m)
+        if not (0.0 < radius_m <= 100.0):
+            raise ValidationError(f"radius_m must be within (0, 100], got {radius_m}")
+    conv_type_norm = str(conv_type).strip().lower()
+    if conv_type_norm not in _VALID_SOFALIZER_TYPES:
+        raise ValidationError(f"conv_type must be one of {sorted(_VALID_SOFALIZER_TYPES)}, got {conv_type!r}")
+
+    sofa_file = Path(sofa_path).expanduser().resolve()
+    if not sofa_file.exists() or not sofa_file.is_file():
+        raise ValidationError(f"SOFA file not found: {sofa_file}")
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise ValidationError("ffmpeg not found on PATH for binaural SOFA convolution")
+    caps = probe_ffmpeg_capabilities()
+    if not caps["filters"].get("sofalizer"):
+        raise ValidationError("Installed FFmpeg does not include the sofalizer filter")
+
+    if buf.frames == 0:
+        empty = np.zeros((0, 2), dtype=np.float32)
+        return AudioBuffer(samples=empty, sample_rate=buf.sample_rate, metadata=dict(buf.metadata)), {
+            "sofa_path": sofa_file.as_posix(),
+            "sofa_sha256": sha256_file(sofa_file),
+            "azimuth_deg": float(azimuth_deg),
+            "elevation_deg": float(elevation_deg),
+            "radius_m": float(radius_m) if radius_m is not None else None,
+            "gain_db": float(gain_db),
+            "interpolate": interpolate,
+            "normalize": normalize,
+            "conv_type": conv_type_norm,
+            "input_channels": buf.channels,
+            "output_channels": 2,
+        }
+
+    if buf.channels == 1:
+        mono_in = np.ascontiguousarray(buf.samples[:, 0], dtype="<f4")
+    else:
+        mono_in = np.ascontiguousarray(0.5 * (buf.samples[:, 0].astype(np.float64) + buf.samples[:, 1].astype(np.float64)), dtype="<f4")
+
+    # Run FFmpeg with cwd set to sofa_file.parent and pass escaped basename so Windows drive colons never collide.
+    sofa_name = _escape_ffmpeg_filter_value(sofa_file.name)
+    opts = [
+        f"sofa={sofa_name}",
+        f"type={conv_type_norm}",
+        f"rotation={azimuth_deg:.6f}",
+        f"elevation={elevation_deg:.6f}",
+        f"interpolate={1 if interpolate else 0}",
+        f"normalize={1 if normalize else 0}",
+        f"gain={gain_db:.6f}",
+    ]
+    if radius_m is not None:
+        opts.append(f"radius={radius_m:.6f}")
+    filt = "aformat=channel_layouts=mono,sofalizer=" + ":".join(opts)
+
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-v", "error",
+        "-f", "f32le",
+        "-ar", str(buf.sample_rate),
+        "-ac", "1",
+        "-i", "pipe:0",
+        "-af", filt,
+        "-f", "f32le",
+        "-acodec", "pcm_f32le",
+        "-ar", str(buf.sample_rate),
+        "-ac", "2",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, input=mono_in.tobytes(), capture_output=True, cwd=str(sofa_file.parent), check=False)
+    if proc.returncode != 0:
+        raise ValidationError(f"FFmpeg sofalizer failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    arr = np.frombuffer(proc.stdout, dtype="<f4")
+    if arr.size % 2 != 0:
+        arr = arr[: arr.size - 1]
+    stereo = arr.reshape((-1, 2)).copy()
+    if stereo.shape[0] > buf.frames:
+        stereo = stereo[: buf.frames].copy()
+    elif stereo.shape[0] < buf.frames:
+        pad = np.zeros((buf.frames - stereo.shape[0], 2), dtype=np.float32)
+        stereo = np.vstack([stereo, pad])
+    if not np.all(np.isfinite(stereo)):
+        raise ValidationError("FFmpeg sofalizer produced non-finite samples")
+
+    meta = {
+        "sofa_path": sofa_file.as_posix(),
+        "sofa_sha256": sha256_file(sofa_file),
+        "azimuth_deg": float(azimuth_deg),
+        "elevation_deg": float(elevation_deg),
+        "radius_m": float(radius_m) if radius_m is not None else None,
+        "gain_db": float(gain_db),
+        "interpolate": interpolate,
+        "normalize": normalize,
+        "conv_type": conv_type_norm,
+        "input_channels": buf.channels,
+        "output_channels": 2,
+    }
+    return AudioBuffer(samples=stereo, sample_rate=buf.sample_rate, metadata={**buf.metadata, "binaural_sofa": meta}), meta

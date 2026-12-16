@@ -19,3 +19,9 @@ temp/
 *.mov
 *.png
 *.jpg
+plugins/
+*.vst3
+*.vst3/
+*.component/
+*.clap
+*.sofa

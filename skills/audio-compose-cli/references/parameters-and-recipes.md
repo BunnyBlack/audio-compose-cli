@@ -146,7 +146,7 @@ Top-level keys (unknown keys raise exit code `1`):
 9. Disk write → readback audit → SHA-256 verification → QA gate check
 
 ### Supported Effect Types in Recipes (Strict Key Validation)
-`gain`, `highpass`, `lowpass`, `eq`, `dynamic_eq`, `match_eq`, `denoise`, `deess`, `declick`, `compress`, `limit`, `normalize`, `match_rms`, `swap`, `balance`, `pan`, `width`, `ild`, `itd`, `time`. Unknown keys inside any effect object raise exit code `1`. Per-clip and per-track effect telemetry (e.g. `triggered`, `max_applied_reduction_db`, `max_gain_reduction_db`) is recorded in `operation.tracks_summary`.
+`gain`, `highpass`, `lowpass`, `eq`, `dynamic_eq`, `match_eq`, `denoise`, `deess`, `declick`, `compress`, `limit`, `normalize`, `match_rms`, `swap`, `balance`, `pan`, `width`, `ild`, `itd`, `binaural`, `vst3`, `time`. Unknown keys inside any effect object raise exit code `1`. Per-clip and per-track effect telemetry (e.g. `triggered`, `max_applied_reduction_db`, `max_gain_reduction_db`) is recorded in `operation.tracks_summary`.
 
 ---
 
@@ -209,6 +209,10 @@ When blending clips recorded on different microphones or rooms:
 - `stereo width`: `--input`, `--width` + common output flags.
 - `stereo ild`: `--input`, `--ild-db`, `--mode {delta,target}`, `--no-preserve-energy` + common output flags.
 - `stereo itd`: `--input`, `--itd-ms` + common output flags.
+- `stereo binaural`: `--input`, `--sofa <file.sofa>`, `--azimuth-deg` (0), `--elevation-deg` (0), `--radius-m` (optional), `--gain-db` (0), `--conv-type {freq,time}` (`freq`), `--no-interpolate`, `--no-normalize` + common output flags.
+- `plugin list`: `--plugin-dir` (repeatable), `--no-system-dirs`.
+- `plugin inspect`: `--plugin <path-or-name>`, `--plugin-dir` (repeatable), `--no-system-dirs`, `--all-values`.
+- `plugin apply`: `--input`, `--plugin <path-or-name>`, `--params-json <json-or-file>`, `--param <key=value>` (repeatable), `--input-gain-db` (0), `--output-gain-db` (0), `--warmup-s` (0.25), `--tail-s` (0), `--keep-tail`, `--no-force-stereo`, `--plugin-dir` (repeatable), `--no-system-dirs` + common output flags.
 - `time stretch`: `--input`, `--tempo`, `--formant {preserved,shifted}`, `--channels {auto,apart,together}` (default `auto`: selects `apart` when stereo `|ILD| >= 12 dB` to prevent Mid/Side crosstalk bleed, otherwise `together`) + common output flags.
 - `time pitch`: `--input`, `--semitones`, `--formant {preserved,shifted}`, `--channels {auto,apart,together}` (default `auto`) + common output flags.
 - `events silence`: `--input`, `--threshold-db` (-50), `--min-silence-s` (0.25), `--out`, `--overwrite`.
@@ -220,7 +224,8 @@ When blending clips recorded on different microphones or rooms:
 
 ### Optional Backends & Feature Requirements
 - **YAML recipes** (`.yaml` / `.yml`): install optional extra `pip install -e ".[yaml]"` (`PyYAML>=6.0.2`).
-- **FFmpeg / FFprobe**: required for lossy codecs (MP3/M4A/AAC/Opus), `--ffmpeg-tp-check` (`ebur128` filter), `time stretch` / `time pitch` (`rubberband` filter), and `media *` commands (`libx264` + `aac` encoders for `still-video`). Run `audio-compose doctor` to verify filter support.
+- **Detachable VST3 plugin host** (`plugin *` and `vst3` timeline effect): install optional extra `pip install -e ".[vst3]"` (`pedalboard>=0.9`). Place local `.vst3` files/bundles in the gitignored `plugins/` folder, configure `AUDIO_COMPOSE_PLUGIN_DIRS`, or pass an explicit `.vst3` path.
+- **FFmpeg / FFprobe**: required for lossy codecs (MP3/M4A/AAC/Opus), `--ffmpeg-tp-check` (`ebur128` filter), `stereo binaural` (`sofalizer` filter), `time stretch` / `time pitch` (`rubberband` filter), and `media *` commands (`libx264` + `aac` encoders for `still-video`). Run `audio-compose doctor` to verify filter support.
 
 ---
 

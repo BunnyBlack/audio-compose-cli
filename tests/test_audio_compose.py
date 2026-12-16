@@ -2887,3 +2887,222 @@ def test_p1_gpt_r5_adversarial_counterexamples(tmp_path):
     for buf_t, bad_ild in ((b_asym, 301.0), (b_asym_r, -301.0)):
         with pytest.raises(ValidationError):
             apply_effect_chain(buf_t, [{"type": "ild", "mode": "target", "ild_db": bad_ild}])
+
+
+def test_binaural_sofa_validation_and_mocked_convolve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SOFA binaural validation, timeline external_files tracking, and mocked FFmpeg sofalizer execution."""
+    import audio_engine.ffmpeg as ff_mod
+    from audio_engine.model import AudioBuffer, ValidationError
+    from audio_engine.spatial import apply_binaural_sofa
+    from audio_engine.timeline import apply_effect_chain, render_timeline, validate_recipe
+
+    sofa_file = tmp_path / "test_hrtf.sofa"
+    sofa_file.write_bytes(b"SYNTHETIC_SOFA_PLACEHOLDER")
+    mono_buf = AudioBuffer(np.linspace(-0.2, 0.2, 480, dtype=np.float32).reshape((-1, 1)), SR)
+
+    # Validation guards: bool/NaN/range/missing file/invalid conv_type
+    with pytest.raises(ValidationError):
+        apply_binaural_sofa(mono_buf, sofa_path=tmp_path / "missing.sofa")
+    for bad_kw in (
+        {"azimuth_deg": True},
+        {"azimuth_deg": float("nan")},
+        {"azimuth_deg": 400.0},
+        {"elevation_deg": 95.0},
+        {"radius_m": 0.0},
+        {"radius_m": -1.0},
+        {"gain_db": 30.0},
+        {"interpolate": "yes"},
+        {"normalize": 1},
+        {"conv_type": "invalid"},
+    ):
+        with pytest.raises(ValidationError):
+            apply_binaural_sofa(mono_buf, sofa_path=sofa_file, **bad_kw)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeCompleted:
+        def __init__(self, stdout: bytes) -> None:
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = b""
+
+    def _fake_run(cmd: list[str], *, input: bytes, capture_output: bool, cwd: str, check: bool) -> _FakeCompleted:
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        mono = np.frombuffer(input, dtype="<f4")
+        # Produce deterministic asymmetric stereo (left=0.8x, right=0.2x) with 16 extra tail frames to verify trim
+        st = np.zeros((mono.size + 16, 2), dtype="<f4")
+        st[: mono.size, 0] = mono * 0.8
+        st[: mono.size, 1] = mono * 0.2
+        return _FakeCompleted(st.tobytes())
+
+    monkeypatch.setattr(ff_mod, "find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(ff_mod, "probe_ffmpeg_capabilities", lambda: {"filters": {"sofalizer": True}})
+    monkeypatch.setattr(ff_mod.subprocess, "run", _fake_run)
+
+    out_buf, meta = apply_binaural_sofa(
+        mono_buf,
+        sofa_path=sofa_file,
+        azimuth_deg=70.0,
+        elevation_deg=-5.0,
+        radius_m=0.25,
+        gain_db=-6.0,
+    )
+    assert out_buf.channels == 2
+    assert out_buf.frames == mono_buf.frames
+    assert captured["cwd"] == str(sofa_file.resolve().parent)
+    assert "sofalizer=sofa=test_hrtf.sofa:" in captured["cmd"][captured["cmd"].index("-af") + 1]
+    assert meta["output_channels"] == 2 and meta["radius_m"] == 0.25
+    assert float(np.sqrt(np.mean(out_buf.samples[:, 0] ** 2))) > float(np.sqrt(np.mean(out_buf.samples[:, 1] ** 2)))
+
+    # Timeline validate + render integration (including external_files SHA-256 registration and mono-project rejection)
+    src_wav = tmp_path / "voice.wav"
+    sf.write(str(src_wav), mono_buf.samples, SR, subtype="FLOAT")
+    recipe = {
+        "schema_version": 1,
+        "project": {"sample_rate": SR, "channels": 2, "mono_to_stereo": "duplicate"},
+        "sources": {"v": {"path": str(src_wav)}},
+        "tracks": [{
+            "id": "t1",
+            "clips": [{
+                "source": "v",
+                "at_s": 0.0,
+                "effects": [{
+                    "type": "binaural",
+                    "sofa_path": str(sofa_file),
+                    "azimuth_deg": 75.0,
+                    "elevation_deg": 0.0,
+                    "radius_m": 0.25,
+                }],
+            }],
+        }],
+    }
+    resolved = validate_recipe(recipe, base_dir=tmp_path)
+    assert sofa_file.resolve().as_posix() in resolved["external_files"]
+    tl_buf, _ = render_timeline(recipe, base_dir=tmp_path)
+    assert tl_buf.channels == 2 and tl_buf.frames == mono_buf.frames
+
+    # Reject binaural in 1-channel mono project
+    mono_recipe = {**recipe, "project": {"sample_rate": SR, "channels": 1}}
+    with pytest.raises(ValidationError):
+        validate_recipe(mono_recipe, base_dir=tmp_path)
+
+    # Reject bad effect params in direct effect chain
+    with pytest.raises(ValidationError):
+        apply_effect_chain(out_buf, [{"type": "binaural", "sofa_path": str(sofa_file), "azimuth_deg": True}])
+
+
+def test_detachable_vst3_plugin_host_and_timeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify detachable VST3 discovery, parameter inspection, processing, CLI, and timeline integration using a mock host."""
+    import types
+    import audio_engine.plugins as pl_mod
+    from audio_engine.model import AudioBuffer, ValidationError
+    from audio_engine.timeline import render_timeline, validate_recipe
+
+    pdir = tmp_path / "local_plugins"
+    pdir.mkdir()
+    fake_vst = pdir / "DemoSpatializer.vst3"
+    fake_vst.write_bytes(b"SYNTHETIC_VST3_BINARY")
+
+    class _FakeParam:
+        def __init__(self, val: Any, prange: Any, valid: list[Any] | None = None) -> None:
+            self.raw_value = 0.5
+            self.range = prange
+            self.valid_values = valid or []
+            self._val = val
+
+    class _FakePlugin:
+        def __init__(self, path: str) -> None:
+            self.name = Path(path).stem
+            self._p_mode = _FakeParam("Center", (None, None, None), ["Left", "Center", "Right"])
+            self._p_gain = _FakeParam(1.0, (0.0, 2.0, None), [])
+            self._p_active = _FakeParam(True, (False, True, 1), [False, True])
+            self.parameters = {"mode": self._p_mode, "gain": self._p_gain, "active": self._p_active}
+            self.mode = "Center"
+            self.gain = 1.0
+            self.active = True
+            self.warmup_calls = 0
+
+        def reset(self) -> None:
+            self.warmup_calls = 0
+
+        def __call__(self, arr: np.ndarray, sample_rate: float, reset: bool = True) -> np.ndarray:
+            out = arr.astype(np.float32).copy() * float(self.gain)
+            if not self.active:
+                return arr.astype(np.float32).copy()
+            if out.shape[0] == 2 and self.mode == "Left":
+                out[1] *= 0.1
+            elif out.shape[0] == 2 and self.mode == "Right":
+                out[0] *= 0.1
+            return out
+
+    fake_pb = types.SimpleNamespace(__version__="0.9-mock", load_plugin=lambda p: _FakePlugin(p))
+    monkeypatch.setattr(pl_mod, "_require_pedalboard", lambda: fake_pb)
+    monkeypatch.setenv(pl_mod.PLUGIN_DIRS_ENV, str(pdir))
+
+    # Discovery & name resolution without explicit path
+    found = pl_mod.discover_vst3_plugins(include_system_dirs=False)
+    assert any(item["name"] == "DemoSpatializer" for item in found)
+    assert pl_mod.resolve_vst3_plugin_path("DemoSpatializer", include_system_dirs=False) == fake_vst.resolve()
+
+    # Parameter inspection
+    info = pl_mod.inspect_vst3_plugin("DemoSpatializer", include_system_dirs=False)
+    assert info["plugin_name"] == "DemoSpatializer"
+    assert info["parameter_count"] == 3
+    assert info["parameters"]["mode"]["valid_values"] == ["Left", "Center", "Right"]
+
+    # Audio processing (mono -> stereo promotion, headroom input/output gain, tail trimming)
+    mono = AudioBuffer(np.full((480, 1), 0.25, dtype=np.float32), SR)
+    out_buf, meta = pl_mod.apply_vst3_plugin(
+        mono,
+        plugin="DemoSpatializer",
+        params={"mode": "Left", "gain": 1.5, "active": True},
+        input_gain_db=-6.0,
+        output_gain_db=6.0,
+        warmup_s=0.01,
+        tail_s=0.01,
+        preserve_length=True,
+        force_stereo=True,
+        include_system_dirs=False,
+    )
+    assert out_buf.channels == 2 and out_buf.frames == mono.frames
+    assert meta["applied_params"]["active"] is True
+    assert float(np.mean(out_buf.samples[:, 0])) > 5.0 * float(np.mean(out_buf.samples[:, 1]))
+
+    # Validation errors: unknown param, bool on numeric param, missing plugin
+    with pytest.raises(ValidationError):
+        pl_mod.apply_vst3_plugin(mono, plugin="DemoSpatializer", params={"nonexistent": 1.0}, include_system_dirs=False)
+    with pytest.raises(ValidationError):
+        pl_mod.apply_vst3_plugin(mono, plugin="DemoSpatializer", params={"gain": True}, include_system_dirs=False)
+    with pytest.raises(ValidationError):
+        pl_mod.resolve_vst3_plugin_path("MissingPluginXYZ", include_system_dirs=False)
+
+    # Timeline recipe validation & rendering with detachable vst3 effect
+    src_wav = tmp_path / "src.wav"
+    sf.write(str(src_wav), mono.samples, SR, subtype="FLOAT")
+    recipe = {
+        "schema_version": 1,
+        "project": {"sample_rate": SR, "channels": 2, "mono_to_stereo": "duplicate"},
+        "sources": {"s": {"path": str(src_wav)}},
+        "tracks": [{
+            "id": "fx_track",
+            "clips": [{
+                "source": "s",
+                "at_s": 0.0,
+                "effects": [{
+                    "type": "vst3",
+                    "plugin": "DemoSpatializer",
+                    "params": {"mode": "Right", "gain": 1.0, "active": True},
+                    "input_gain_db": -6.0,
+                    "output_gain_db": 6.0,
+                    "warmup_s": 0.01,
+                    "include_system_dirs": False,
+                }],
+            }],
+        }],
+    }
+    res_rec = validate_recipe(recipe, base_dir=tmp_path)
+    assert res_rec["tracks"][0]["clips"][0]["effects"][0]["plugin"] == fake_vst.resolve().as_posix()
+    tl_buf, _ = render_timeline(recipe, base_dir=tmp_path)
+    assert tl_buf.channels == 2 and tl_buf.frames == mono.frames
+    assert float(np.mean(tl_buf.samples[:, 1])) > 5.0 * float(np.mean(tl_buf.samples[:, 0]))

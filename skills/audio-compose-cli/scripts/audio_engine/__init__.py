@@ -41,6 +41,7 @@ from .ffmpeg import (
     mux_audio_to_video,
     probe_ffmpeg_capabilities,
     rubberband_transform,
+    sofalizer_convolve,
     verify_media_streams,
 )
 from .filters import (
@@ -75,7 +76,16 @@ from .model import (
     sha256_file,
     sha256_pcm,
 )
-from .spatial import apply_balance, apply_ild, apply_itd, apply_pan, apply_stereo_width, swap_channels
+from .plugins import (
+    PLUGIN_DIRS_ENV,
+    apply_vst3_plugin,
+    default_plugin_search_dirs,
+    discover_vst3_plugins,
+    inspect_vst3_plugin,
+    probe_vst3_host,
+    resolve_vst3_plugin_path,
+)
+from .spatial import apply_balance, apply_binaural_sofa, apply_ild, apply_itd, apply_pan, apply_stereo_width, swap_channels
 from .timeline import apply_effect_chain, apply_single_effect, load_recipe_file, render_timeline, validate_recipe
 
 __all__ = [
@@ -147,6 +157,15 @@ __all__ = [
     "apply_stereo_width",
     "apply_ild",
     "apply_itd",
+    "apply_binaural_sofa",
+    "sofalizer_convolve",
+    "PLUGIN_DIRS_ENV",
+    "default_plugin_search_dirs",
+    "discover_vst3_plugins",
+    "probe_vst3_host",
+    "resolve_vst3_plugin_path",
+    "inspect_vst3_plugin",
+    "apply_vst3_plugin",
     "validate_recipe",
     "load_recipe_file",
     "apply_single_effect",

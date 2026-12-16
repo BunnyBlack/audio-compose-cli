@@ -75,7 +75,7 @@ def _probe_ffmpeg_lightweight() -> dict[str, Any]:
 
 def _cmd_doctor(_args: argparse.Namespace) -> dict[str, Any]:
     """Bootstrap-safe environment check that works even when audio dependencies are missing."""
-    pkgs = ["numpy", "scipy", "soundfile", "pyloudnorm", "soxr", "PIL", "yaml", "pytest"]
+    pkgs = ["numpy", "scipy", "soundfile", "pyloudnorm", "soxr", "PIL", "yaml", "pedalboard", "pytest"]
     versions: dict[str, str | None] = {}
     for name in pkgs:
         if importlib.util.find_spec(name) is None:
@@ -87,6 +87,17 @@ def _cmd_doctor(_args: argparse.Namespace) -> dict[str, Any]:
             except Exception as exc:
                 versions[name] = f"import_error:{exc}"
     ff = _probe_ffmpeg_lightweight()
+    vst3_host: dict[str, Any] = {
+        "available": bool(versions.get("pedalboard") and not str(versions["pedalboard"]).startswith("import_error:")),
+        "backend": "pedalboard",
+        "version": versions.get("pedalboard"),
+        "discovered_count": 0,
+    }
+    try:
+        from audio_engine.plugins import probe_vst3_host  # type: ignore[import-not-found]
+        vst3_host = probe_vst3_host()
+    except Exception:
+        pass
     core_required = ("numpy", "scipy", "soundfile", "pyloudnorm", "soxr", "PIL")
     missing = [k for k in core_required if not versions.get(k) or str(versions[k]).startswith("import_error:")]
     core_ok = len(missing) == 0
@@ -100,6 +111,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> dict[str, Any]:
         "packages": versions,
         "missing_core_packages": missing,
         "ffmpeg": ff,
+        "vst3_host": vst3_host,
         "core_ready": core_ok,
     }
 
@@ -1070,6 +1082,102 @@ def _cmd_restore_declick(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _parse_plugin_params(params_json: str | None, param_items: list[str] | None) -> dict[str, Any]:
+    from audio_engine.model import ValidationError
+
+    merged: dict[str, Any] = {}
+    if params_json:
+        raw_str = str(params_json).strip()
+        p_path = Path(raw_str)
+        if not raw_str.startswith("{") and p_path.exists() and p_path.is_file():
+            raw_str = p_path.read_text(encoding="utf-8")
+        try:
+            loaded = json.loads(raw_str)
+        except Exception as exc:
+            raise ValidationError(f"Invalid --params-json payload: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValidationError("--params-json must decode to a JSON object")
+        merged.update(loaded)
+    if param_items:
+        for item in param_items:
+            if "=" not in item:
+                raise ValidationError(f"Invalid --param entry {item!r}; expected key=value")
+            k, raw_v = item.split("=", 1)
+            k = k.strip()
+            if not k:
+                raise ValidationError(f"Empty parameter key in --param {item!r}")
+            v_str = raw_v.strip()
+            try:
+                val = json.loads(v_str)
+            except Exception:
+                val = v_str
+            merged[k] = val
+    return merged
+
+
+def _cmd_plugin_list(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    host = eng.probe_vst3_host(
+        plugin_dirs=args.plugin_dir or None,
+        include_system_dirs=not args.no_system_dirs,
+    )
+    return {
+        "status": "ok",
+        "command": "plugin list",
+        "schema_version": SCHEMA_VERSION,
+        "vst3_host": host,
+    }
+
+
+def _cmd_plugin_inspect(args: argparse.Namespace) -> dict[str, Any]:
+    eng = _load_engine()
+    info = eng.inspect_vst3_plugin(
+        args.plugin,
+        base_dir=Path.cwd(),
+        plugin_dirs=args.plugin_dir or None,
+        include_system_dirs=not args.no_system_dirs,
+        include_all_values=args.all_values,
+    )
+    return {
+        "status": "ok",
+        "command": "plugin inspect",
+        "schema_version": SCHEMA_VERSION,
+        **info,
+    }
+
+
+def _cmd_plugin_apply(args: argparse.Namespace) -> dict[str, Any]:
+    params = _parse_plugin_params(args.params_json, args.param)
+    return _run_single_input_transform(
+        "plugin apply",
+        args,
+        lambda e, b: e.apply_vst3_plugin(
+            b,
+            plugin=args.plugin,
+            params=params,
+            input_gain_db=args.input_gain_db,
+            output_gain_db=args.output_gain_db,
+            warmup_s=args.warmup_s,
+            tail_s=args.tail_s,
+            preserve_length=not args.keep_tail,
+            force_stereo=not args.no_force_stereo,
+            base_dir=Path.cwd(),
+            plugin_dirs=args.plugin_dir or None,
+            include_system_dirs=not args.no_system_dirs,
+        ),
+        recipe_extra={
+            "plugin": args.plugin,
+            "params": params,
+            "input_gain_db": args.input_gain_db,
+            "output_gain_db": args.output_gain_db,
+            "warmup_s": args.warmup_s,
+            "tail_s": args.tail_s,
+            "preserve_length": not args.keep_tail,
+            "force_stereo": not args.no_force_stereo,
+        },
+    )
+
+
 def _cmd_events(args: argparse.Namespace, *, kind: str) -> dict[str, Any]:
     eng = _load_engine()
     from audio_engine.model import file_transaction, validate_distinct_paths
@@ -1844,6 +1952,78 @@ def build_parser() -> JsonArgumentParser:
             recipe_extra={"itd_ms": a.itd_ms},
         )
     )
+
+    p_bn = st_sub.add_parser("binaural", help="Spatialize audio to binaural stereo using an external SOFA HRTF file")
+    p_bn.add_argument("--input", required=True)
+    p_bn.add_argument("--sofa", required=True, help="Path to a standard .sofa HRTF dataset")
+    p_bn.add_argument("--azimuth-deg", type=float, default=0.0, help="Horizontal azimuth rotation in degrees (FFmpeg sofalizer convention)")
+    p_bn.add_argument("--elevation-deg", type=float, default=0.0, help="Vertical elevation in degrees [-90, 90]")
+    p_bn.add_argument("--radius-m", type=float, default=None, help="Optional source radius in meters (for multi-distance SOFA datasets)")
+    p_bn.add_argument("--gain-db", type=float, default=0.0, help="Output gain adjustment inside sofalizer (dB)")
+    p_bn.add_argument("--conv-type", choices=["freq", "time"], default="freq", help="Convolution domain (freq or time)")
+    p_bn.add_argument("--no-interpolate", action="store_true", help="Disable HRTF interpolation between neighboring angles")
+    p_bn.add_argument("--no-normalize", action="store_true", help="Disable sofalizer internal IR normalization")
+    _add_common_output_args(p_bn)
+    p_bn.set_defaults(
+        handler=lambda a: _run_single_input_transform(
+            "stereo binaural",
+            a,
+            lambda e, b: e.apply_binaural_sofa(
+                b,
+                sofa_path=a.sofa,
+                azimuth_deg=a.azimuth_deg,
+                elevation_deg=a.elevation_deg,
+                radius_m=a.radius_m,
+                gain_db=a.gain_db,
+                interpolate=not a.no_interpolate,
+                normalize=not a.no_normalize,
+                conv_type=a.conv_type,
+            ),
+            extra_inputs=[Path(a.sofa)],
+            recipe_extra={
+                "sofa_path": Path(a.sofa).resolve().as_posix(),
+                "azimuth_deg": a.azimuth_deg,
+                "elevation_deg": a.elevation_deg,
+                "radius_m": a.radius_m,
+                "gain_db": a.gain_db,
+                "interpolate": not a.no_interpolate,
+                "normalize": not a.no_normalize,
+                "conv_type": a.conv_type,
+            },
+        )
+    )
+
+    # plugin (optional detachable VST3 host)
+    p_pl = sub.add_parser("plugin", help="Optional detachable VST3 plugin host (list, inspect, apply)")
+    pl_sub = p_pl.add_subparsers(dest="action", required=True)
+
+    p_pll = pl_sub.add_parser("list", help="List available local and system VST3 plugins")
+    p_pll.add_argument("--plugin-dir", action="append", default=None, help="Additional directory to scan for .vst3 plugins")
+    p_pll.add_argument("--no-system-dirs", action="store_true", help="Scan only explicit/env/local plugins/ directories")
+    p_pll.set_defaults(handler=_cmd_plugin_list)
+
+    p_pli = pl_sub.add_parser("inspect", help="Inspect parameter schema of a local or system VST3 plugin")
+    p_pli.add_argument("--plugin", required=True, help="Explicit .vst3 path or plugin name discovered in plugin dirs")
+    p_pli.add_argument("--plugin-dir", action="append", default=None, help="Additional directory to search for plugins")
+    p_pli.add_argument("--no-system-dirs", action="store_true", help="Search only explicit/env/local plugins/ directories")
+    p_pli.add_argument("--all-values", action="store_true", help="Emit complete valid_values lists instead of previews")
+    p_pli.set_defaults(handler=_cmd_plugin_inspect)
+
+    p_pla = pl_sub.add_parser("apply", help="Process audio offline through a local or system VST3 plugin")
+    p_pla.add_argument("--input", required=True)
+    p_pla.add_argument("--plugin", required=True, help="Explicit .vst3 path or plugin name discovered in plugin dirs")
+    p_pla.add_argument("--params-json", default=None, help="JSON object string or path to JSON file of plugin parameters")
+    p_pla.add_argument("--param", action="append", default=None, help="Repeatable key=value parameter override (JSON-typed or string)")
+    p_pla.add_argument("--input-gain-db", type=float, default=0.0, help="Pre-plugin headroom gain in dB")
+    p_pla.add_argument("--output-gain-db", type=float, default=0.0, help="Post-plugin makeup gain in dB")
+    p_pla.add_argument("--warmup-s", type=float, default=0.25, help="Silent warm-up duration (s) to settle plugin smoothers")
+    p_pla.add_argument("--tail-s", type=float, default=0.0, help="Extra trailing silence (s) fed through plugin for ring-out")
+    p_pla.add_argument("--keep-tail", action="store_true", help="Keep trailing tail_s frames instead of trimming to input length")
+    p_pla.add_argument("--no-force-stereo", action="store_true", help="Keep mono inputs mono instead of duplicating to stereo")
+    p_pla.add_argument("--plugin-dir", action="append", default=None, help="Additional directory to search for plugins")
+    p_pla.add_argument("--no-system-dirs", action="store_true", help="Search only explicit/env/local plugins/ directories")
+    _add_common_output_args(p_pla)
+    p_pla.set_defaults(handler=_cmd_plugin_apply)
 
     # time
     p_tm = sub.add_parser("time", help="Time-stretch and pitch-shift via FFmpeg Rubber Band")

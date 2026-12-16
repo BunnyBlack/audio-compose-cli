@@ -43,7 +43,8 @@ from .model import (
     sec_to_frames,
     sha256_file,
 )
-from .spatial import apply_balance, apply_ild, apply_itd, apply_pan, apply_stereo_width, swap_channels
+from .plugins import apply_vst3_plugin, resolve_vst3_plugin_path
+from .spatial import apply_balance, apply_binaural_sofa, apply_ild, apply_itd, apply_pan, apply_stereo_width, swap_channels
 
 ALLOWED_TOP_KEYS = {"schema_version", "project", "sources", "tracks", "master", "qa", "chapters", "external_files"}
 ALLOWED_PROJECT_KEYS = {"sample_rate", "channels", "allow_resample", "mono_to_stereo"}
@@ -134,6 +135,8 @@ ALLOWED_EFFECT_TYPES = {
     "width",
     "ild",
     "itd",
+    "binaural",
+    "vst3",
     "time",
 }
 ALLOWED_EFFECT_KEYS: dict[str, set[str]] = {
@@ -169,9 +172,11 @@ ALLOWED_EFFECT_KEYS: dict[str, set[str]] = {
     "width": {"type", "width"},
     "ild": {"type", "ild_db", "mode", "preserve_energy"},
     "itd": {"type", "itd_ms"},
+    "binaural": {"type", "sofa_path", "azimuth_deg", "elevation_deg", "radius_m", "gain_db", "interpolate", "normalize", "conv_type"},
+    "vst3": {"type", "plugin", "params", "input_gain_db", "output_gain_db", "warmup_s", "tail_s", "preserve_length", "force_stereo", "plugin_dirs", "include_system_dirs"},
     "time": {"type", "tempo", "pitch_semitones", "formant", "channels"},
 }
-STEREO_ONLY_EFFECTS = {"swap", "balance", "width", "ild", "itd"}
+STEREO_ONLY_EFFECTS = {"swap", "balance", "width", "ild", "itd", "binaural"}
 
 
 def load_recipe_file(path: Path | str) -> dict[str, Any]:
@@ -410,6 +415,43 @@ def apply_single_effect(
         )
     if etype == "itd":
         return apply_itd(buf, _req_f("itd_ms"))
+    if etype == "binaural":
+        raw_sofa = params.get("sofa_path")
+        if not raw_sofa:
+            raise ValidationError("Effect 'binaural' requires 'sofa_path'")
+        sp = Path(str(raw_sofa))
+        if not sp.is_absolute() and base_dir is not None:
+            sp = (base_dir / sp).resolve()
+        return apply_binaural_sofa(
+            buf,
+            sofa_path=sp,
+            azimuth_deg=_req_f("azimuth_deg", 0.0),
+            elevation_deg=_req_f("elevation_deg", 0.0),
+            radius_m=_opt_f("radius_m"),
+            gain_db=_req_f("gain_db", 0.0),
+            interpolate=_req_bool("interpolate", True),
+            normalize=_req_bool("normalize", True),
+            conv_type=str(params.get("conv_type", "freq")),
+        )
+    if etype == "vst3":
+        raw_plugin = params.get("plugin")
+        if not raw_plugin:
+            raise ValidationError("Effect 'vst3' requires 'plugin'")
+        pdirs = params.get("plugin_dirs")
+        return apply_vst3_plugin(
+            buf,
+            plugin=str(raw_plugin),
+            params=params.get("params"),
+            input_gain_db=_req_f("input_gain_db", 0.0),
+            output_gain_db=_req_f("output_gain_db", 0.0),
+            warmup_s=_req_f("warmup_s", 0.25),
+            tail_s=_req_f("tail_s", 0.0),
+            preserve_length=_req_bool("preserve_length", True),
+            force_stereo=_req_bool("force_stereo", buf.channels == 2),
+            base_dir=base_dir,
+            plugin_dirs=pdirs,
+            include_system_dirs=_req_bool("include_system_dirs", True),
+        )
     if etype == "time":
         ch_mode = str(params.get("channels", "auto"))
         formant = str(params.get("formant", "preserved"))
@@ -732,6 +774,63 @@ def _validate_and_resolve_effects(
                 raise ValidationError(f"{ec} invalid frequency range [{fmin}, {fmax}] Hz")
             if ftaps < 65 or ftaps % 2 == 0:
                 raise ValidationError(f"{ec}.fir_taps must be an odd integer >= 65, got {ftaps}")
+        elif etype == "binaural":
+            if not eff.get("sofa_path") or not isinstance(eff["sofa_path"], str):
+                raise ValidationError(f"{ec}.sofa_path must be a non-empty file path string")
+            if "azimuth_deg" in eff:
+                az = _req_num(f"{ec}.azimuth_deg", eff["azimuth_deg"])
+                if not (-360.0 <= az <= 360.0):
+                    raise ValidationError(f"{ec}.azimuth_deg must be in [-360, 360], got {az}")
+            if "elevation_deg" in eff:
+                el = _req_num(f"{ec}.elevation_deg", eff["elevation_deg"])
+                if not (-90.0 <= el <= 90.0):
+                    raise ValidationError(f"{ec}.elevation_deg must be in [-90, 90], got {el}")
+            if eff.get("radius_m") is not None:
+                rm = _req_num(f"{ec}.radius_m", eff["radius_m"])
+                if not (0.0 < rm <= 100.0):
+                    raise ValidationError(f"{ec}.radius_m must be in (0, 100], got {rm}")
+            if "gain_db" in eff:
+                gdb = _req_num(f"{ec}.gain_db", eff["gain_db"])
+                if not (-60.0 <= gdb <= 24.0):
+                    raise ValidationError(f"{ec}.gain_db must be in [-60, 24], got {gdb}")
+            if "interpolate" in eff:
+                _req_bool(f"{ec}.interpolate", eff["interpolate"])
+            if "normalize" in eff:
+                _req_bool(f"{ec}.normalize", eff["normalize"])
+            if "conv_type" in eff and str(eff["conv_type"]).strip().lower() not in {"freq", "time"}:
+                raise ValidationError(f"{ec}.conv_type must be 'freq' or 'time', got {eff['conv_type']!r}")
+        elif etype == "vst3":
+            if not eff.get("plugin") or not isinstance(eff["plugin"], str):
+                raise ValidationError(f"{ec}.plugin must be a non-empty plugin path or name")
+            if eff.get("params") is not None and not isinstance(eff["params"], dict):
+                raise ValidationError(f"{ec}.params must be an object mapping parameter_name -> value")
+            if "input_gain_db" in eff:
+                ig = _req_num(f"{ec}.input_gain_db", eff["input_gain_db"])
+                if not (-60.0 <= ig <= 24.0):
+                    raise ValidationError(f"{ec}.input_gain_db must be in [-60, 24], got {ig}")
+            if "output_gain_db" in eff:
+                og = _req_num(f"{ec}.output_gain_db", eff["output_gain_db"])
+                if not (-60.0 <= og <= 24.0):
+                    raise ValidationError(f"{ec}.output_gain_db must be in [-60, 24], got {og}")
+            if "warmup_s" in eff:
+                ws = _req_num(f"{ec}.warmup_s", eff["warmup_s"])
+                if not (0.0 <= ws <= 5.0):
+                    raise ValidationError(f"{ec}.warmup_s must be in [0, 5.0], got {ws}")
+            if "tail_s" in eff:
+                ts = _req_num(f"{ec}.tail_s", eff["tail_s"])
+                if not (0.0 <= ts <= 30.0):
+                    raise ValidationError(f"{ec}.tail_s must be in [0, 30.0], got {ts}")
+            if "preserve_length" in eff:
+                _req_bool(f"{ec}.preserve_length", eff["preserve_length"])
+            if "force_stereo" in eff:
+                fs = _req_bool(f"{ec}.force_stereo", eff["force_stereo"])
+                if fs and channels != 2:
+                    raise ValidationError(f"{ec}.force_stereo=true requires a 2-channel stereo project")
+            inc_sys = _req_bool(f"{ec}.include_system_dirs", eff["include_system_dirs"]) if "include_system_dirs" in eff else True
+            pdirs = eff.get("plugin_dirs")
+            if pdirs is not None and (not isinstance(pdirs, list) or not all(isinstance(x, str) for x in pdirs)):
+                raise ValidationError(f"{ec}.plugin_dirs must be a list of directory path strings")
+            resolve_vst3_plugin_path(eff["plugin"], base_dir=cwd, plugin_dirs=pdirs, include_system_dirs=inc_sys)
         elif etype == "time":
             ch_mode = str(eff.get("channels", "auto"))
             if ch_mode not in {"auto", "apart", "together"}:
@@ -745,7 +844,16 @@ def _validate_and_resolve_effects(
                 )
         norm_eff = dict(eff)
         norm_eff["type"] = etype
-        for path_key in ("noise_path", "reference_path"):
+        if etype == "vst3":
+            inc_sys = bool(norm_eff.get("include_system_dirs", True))
+            resolved_p = resolve_vst3_plugin_path(
+                norm_eff["plugin"],
+                base_dir=cwd,
+                plugin_dirs=norm_eff.get("plugin_dirs"),
+                include_system_dirs=inc_sys,
+            )
+            norm_eff["plugin"] = resolved_p.as_posix()
+        for path_key in ("noise_path", "reference_path", "sofa_path"):
             if norm_eff.get(path_key):
                 rp = Path(str(norm_eff[path_key]))
                 if not rp.is_absolute():

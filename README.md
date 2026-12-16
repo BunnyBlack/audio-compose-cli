@@ -36,8 +36,12 @@ audio-compose-cli/
 
 ```bash
 pip install -e .
+# Optional: enable detachable local/system VST3 plugin hosting
+pip install -e ".[vst3]"
 audio-compose doctor
 ```
+
+> **Optional Local VST3 Plugins**: The public repository ships no third-party `.vst3` binaries or `.sofa` datasets. To use local VST3 plugins offline, install `.[vst3]` and drop `.vst3` files/bundles into the gitignored `plugins/` directory (or point `AUDIO_COMPOSE_PLUGIN_DIRS` / `--plugin` at any installed `.vst3`). Inspect available plugins with `audio-compose plugin list` and `audio-compose plugin inspect --plugin <name>`.
 
 ### Option 2: Run directly as a Skill script
 

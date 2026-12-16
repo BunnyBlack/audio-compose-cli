@@ -22,7 +22,8 @@ description: Use when inspecting, splitting, cleaning, tone-matching, compressin
 | **音色与声学对齐** | `tone highpass` / `lowpass` / `eq` / `dynamic-eq` / `sidechain-dynamic-eq` / `fingerprint` / `match-eq` | 巴特沃斯高/低通、RBJ 参数均衡、自触发与外部侧链动态均衡（均支持 `--channels both/left/right/mid/side`）、提取平滑频谱指纹、线性相位 Match EQ 对齐不同录音设备的宏观频响 |
 | **修复净化** | `restore denoise` / `deess` / `declick` | STFT 频谱门控降噪（支持高频保护 `protect-above-hz` 与立体声联动 `--stereo-linked`）、分频立体声联动动态去齿音（支持 `--attack-ms` / `--release-ms`）、孤立点击/断裂局部插值修复（区外逐样本不变，可选 `--diff-out` 差值试听） |
 | **动态控制** | `dynamics normalize` / `match-rms` / `compress` / `limit` | LUFS/RMS 电平对齐（`match-rms` 支持 `--active-threshold-db` 活动区门限与 `--channel all/left/right/max`）、立体声联动软拐点压缩、4× 过采样前瞻真峰值限制器 |
-| **立体声与双耳** | `stereo swap` / `balance` / `pan` / `width` / `ild` / `itd` | 声道互换、独立微调、等功率声像、中侧宽度、能量守恒 ILD 与亚采样精确 ITD 延迟 |
+| **立体声与双耳** | `stereo swap` / `balance` / `pan` / `width` / `ild` / `itd` / `binaural` | 声道互换、独立微调、等功率声像、中侧宽度、能量守恒 ILD、亚采样精确 ITD 延迟与外部 SOFA HRTF 双耳卷积（`sofalizer`） |
+| **可选外部插件** | `plugin list` / `inspect` / `apply` | 可选可拆卸 VST3 离线宿主（`pip install "audio-compose-cli[vst3]"`），自动扫描本地 gitignored `plugins/`、`AUDIO_COMPOSE_PLUGIN_DIRS` 或系统 VST3 目录，支持参数查询与确定性离线渲染 |
 | **时间与音高** | `time stretch` / `pitch` | 调用 FFmpeg Rubber Band 做无机械感微幅变速/变调；`--channels auto` 在高分离度立体声（`\|ILD\| ≥ 12 dB`）自动切 `apart` 避免 Mid/Side 跨声道串音，常规立体声保留 `together` |
 | **事件提取** | `events silence` / `onset` / `clicks` | 导出静音区间、瞬态起音时间戳（含左右声道主导方向）或孤立点击/断点候选区，支持 JSON/CSV 供下游自动化或 `restore declick --regions` 精确修复 |
 | **音画封装** | `media extract` / `mux` / `still-video` | 从视频抽无损音轨、带时间偏移音画混流、静态封面 + 音频 + 章节打包 MP4 |
